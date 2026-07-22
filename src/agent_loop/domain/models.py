@@ -189,3 +189,37 @@ class PolicyDecision(BaseModel):
     action: PolicyAction
     allowed: bool
     reason: str = ""
+
+
+# ── Phần 3 (P2-005): aggregate Session + read-model SessionSummary (§5) ──
+
+
+class Session(BaseModel):
+    id: str
+    goal: str
+    project_dir: Path
+    state: State = State.IDLE
+    window: int = 0
+    plan: Plan | None = None
+    reviews: list[Review] = []
+    last_checks: list[CheckResult] = []
+    artifacts: list[Artifact] = []
+    agent_sessions: dict[AgentName, AgentSession] = {}
+    pending_instructions: list[Instruction] = []
+    workflow_state: WorkflowState
+    decisions: list[Decision] = []
+    policy_snapshot: dict[str, object] = {}
+    review_iteration: int = 0
+    check_retries: int = 0
+    max_review_iterations: int = 3
+    max_check_retries: int = 2
+    created_at: datetime
+    updated_at: datetime
+    config_snapshot: dict[str, object] = {}
+
+
+class SessionSummary(BaseModel):
+    id: str
+    goal: str
+    state: State
+    updated_at: datetime

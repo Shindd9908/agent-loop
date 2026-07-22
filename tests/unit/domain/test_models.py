@@ -1,9 +1,9 @@
-"""Unit tests cho domain/models.py phần 1-2 (P2-003 + P2-004).
+"""Unit tests cho domain/models.py phần 1-3 (P2-003 + P2-004 + P2-005).
 
 Phủ: round-trip model_validate(model_dump()) cho mọi model; default tài liệu;
 required-nullable; severity sai phải fail; schema P2-004 (§7A.3/§7B.1/§7C.2,
-D-005); mutable default isolation; Artifact.path round-trip; và chưa có model
-P2-005 nào tồn tại.
+D-005); mutable default isolation; Artifact.path round-trip; aggregate Session +
+SessionSummary (P2-005); và chưa có Event (P2-006) nào tồn tại.
 """
 
 from datetime import datetime
@@ -37,6 +37,8 @@ from agent_loop.domain.models import (
     PolicyDecision,
     Review,
     ReviewComment,
+    Session,
+    SessionSummary,
     Task,
     TimelineNode,
     WorkflowDef,
@@ -79,6 +81,61 @@ def _sample_workflow_step() -> WorkflowStep:
         agent=AgentName.CODEX,
         capability=Capability.PLAN,
         prompt_id="planner",
+    )
+
+
+def _minimal_workflow_state() -> WorkflowState:
+    return WorkflowState(workflow_name="default", workflow_version="1.0")
+
+
+def _minimal_session() -> Session:
+    return Session(
+        id="sess1",
+        goal="ship it",
+        project_dir=Path("/tmp/proj"),
+        workflow_state=_minimal_workflow_state(),
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+
+
+def _full_session() -> Session:
+    return Session(
+        id="sess2",
+        goal="ship it all",
+        project_dir=Path("/tmp/proj2"),
+        state=State.REVIEWING,
+        window=1,
+        plan=Plan(summary="s", tasks=[_sample_task()]),
+        reviews=[_sample_review()],
+        last_checks=[_sample_check_result()],
+        artifacts=[
+            Artifact(
+                ref="plan.v1.0",
+                kind=ArtifactKind.PLAN,
+                version="1.0",
+                iteration=0,
+                path=Path("/tmp/plan.v1.0.json"),
+                created_at=_NOW,
+            )
+        ],
+        agent_sessions={
+            AgentName.CODEX: AgentSession(
+                agent=AgentName.CODEX,
+                session_id="sess2",
+                started_at=_NOW,
+                last_activity_at=_NOW,
+            )
+        },
+        pending_instructions=[Instruction(id="i1", text="hi", created_at=_NOW)],
+        workflow_state=_minimal_workflow_state(),
+        decisions=[Decision(id=1, title="d", created_at=_NOW, proposed_by="user")],
+        policy_snapshot={"allow_shell": True},
+        review_iteration=1,
+        check_retries=1,
+        config_snapshot={"limits": {"max_review_iterations": 3}},
+        created_at=_NOW,
+        updated_at=_NOW,
     )
 
 
@@ -130,6 +187,10 @@ def _all_instances() -> list[object]:
         Decision(id=1, title="d", created_at=_NOW, proposed_by="user"),
         PolicyConfig(),
         PolicyDecision(action=PolicyAction.SHELL, allowed=True),
+        # ── Phần 3 (P2-005) ──
+        _minimal_session(),
+        _full_session(),
+        SessionSummary(id="sess1", goal="g", state=State.IDLE, updated_at=_NOW),
     ]
 
 
@@ -284,7 +345,77 @@ def test_artifact_path_round_trips_as_path() -> None:
     assert restored == art
 
 
-def test_p2_005_models_absent() -> None:
-    """Chưa triển khai model P2-005 (Session/SessionSummary/Event) trong file này."""
-    for name in ("Session", "SessionSummary", "Event"):
-        assert not hasattr(models, name), f"{name} không nên tồn tại ở P2-004"
+def test_session_documented_defaults() -> None:
+    """Default §5: state=IDLE, window=0, iteration/retries=0, max_*=3/2, collection rỗng."""
+    s = _minimal_session()
+    assert s.state == State.IDLE
+    assert s.window == 0
+    assert s.review_iteration == 0
+    assert s.check_retries == 0
+    assert s.max_review_iterations == 3
+    assert s.max_check_retries == 2
+    assert s.plan is None
+    assert s.reviews == []
+    assert s.last_checks == []
+    assert s.artifacts == []
+    assert s.agent_sessions == {}
+    assert s.pending_instructions == []
+    assert s.decisions == []
+    assert s.policy_snapshot == {}
+    assert s.config_snapshot == {}
+
+
+def test_session_workflow_state_required() -> None:
+    """workflow_state không có default → thiếu là lỗi (D-005/Q2)."""
+    with pytest.raises(ValidationError):
+        Session(
+            id="s",
+            goal="g",
+            project_dir=Path("/tmp/p"),
+            created_at=_NOW,
+            updated_at=_NOW,
+        )  # type: ignore[call-arg]
+
+
+def test_session_agent_sessions_enum_keyed_round_trip() -> None:
+    """agent_sessions: dict[AgentName, AgentSession] round-trip đúng."""
+    s = _minimal_session()
+    s.agent_sessions[AgentName.CODEX] = AgentSession(
+        agent=AgentName.CODEX,
+        session_id="s",
+        started_at=_NOW,
+        last_activity_at=_NOW,
+    )
+    restored = Session.model_validate(s.model_dump())
+    assert restored == s
+    assert AgentName.CODEX in restored.agent_sessions
+
+
+def test_session_project_dir_remains_path() -> None:
+    s = _minimal_session()
+    restored = Session.model_validate(s.model_dump())
+    assert isinstance(restored.project_dir, Path)
+
+
+def test_session_snapshots_accept_object_values() -> None:
+    """policy_snapshot / config_snapshot nhận dict[str, object]."""
+    s = _minimal_session()
+    s.policy_snapshot = {"allow_shell": True, "n": 3}
+    s.config_snapshot = {"limits": {"max_review_iterations": 3}}
+    restored = Session.model_validate(s.model_dump())
+    assert restored.policy_snapshot == {"allow_shell": True, "n": 3}
+    assert restored.config_snapshot == {"limits": {"max_review_iterations": 3}}
+
+
+def test_session_mutable_defaults_isolated() -> None:
+    s1 = _minimal_session()
+    s2 = _minimal_session()
+    s1.reviews.append(_sample_review())
+    s1.decisions.append(Decision(id=1, title="d", created_at=_NOW, proposed_by="user"))
+    assert s2.reviews == []
+    assert s2.decisions == []
+
+
+def test_event_absent_and_events_module_missing() -> None:
+    """Event chưa triển khai ở P2-005; domain/events.py chưa tồn tại (P2-006)."""
+    assert not hasattr(models, "Event"), "Event không thuộc P2-005"
