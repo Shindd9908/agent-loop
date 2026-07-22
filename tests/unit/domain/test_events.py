@@ -10,7 +10,6 @@ import ast
 import inspect
 import json
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -154,8 +153,3 @@ def test_events_module_does_not_import_domain_models() -> None:
         elif isinstance(node, ast.ImportFrom):
             imported.append(node.module or "")
     assert not any("models" in name for name in imported), imported
-
-
-def test_state_machine_absent() -> None:
-    sm = Path(events_module.__file__).parent / "state_machine.py"
-    assert not sm.exists(), "state_machine.py (P2-007) chưa được triển khai"
