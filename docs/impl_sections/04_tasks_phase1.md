@@ -2,6 +2,17 @@
 
 > Nguồn: DESIGN §8 P1. Mọi task độc lập, 15–30 phút. `Files` dùng path theo §2. Kỳ vọng test gộp trong Acceptance Criteria.
 
+> **Quy ước hợp đồng file — áp dụng cho MỌI task trong tài liệu này (mọi phase):**
+> Trường **`Files`** của mỗi task liệt kê **Required Source Files** — file production bắt buộc (giữ nguyên, không thay đổi). Ngoài ra, mỗi task mặc nhiên được phép tạo **Allowed Supporting Files** *khi và chỉ khi cần để thỏa Acceptance Criteria của chính task đó*, mà **không cần liệt kê riêng** và **không** bị coi là vượt phạm vi:
+> - `tests/**` (unit/integration test của task, gồm `__init__.py` để tạo package test)
+> - `tests/fixtures/**`
+> - `conftest.py`
+> - test utilities / helper cho test
+> - snapshots
+> - file helper tạm thời do task yêu cầu
+>
+> Tạo các Allowed Supporting Files nêu trên để đáp ứng Acceptance Criteria **không cần** Architecture Note. Quy ước này chỉ làm rõ phạm vi output; **không** thay đổi thứ tự task, dependency, acceptance criteria hay roadmap.
+
 ---
 
 ### P1-001

@@ -29,6 +29,9 @@ agent-loop = "agent_loop.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+agent_loop = ["templates/*.yaml", "templates/prompts/*.md"]
+
 [tool.ruff]
 src = ["src", "tests"]
 target-version = "py311"
