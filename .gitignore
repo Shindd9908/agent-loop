@@ -1,2 +1,24 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
 
+# Packaging / build metadata
+*.egg-info/
+build/
+dist/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Editors / IDEs
 .idea/
+.vscode/
+
+# OS
+.DS_Store
