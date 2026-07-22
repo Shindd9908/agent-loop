@@ -4,13 +4,7 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="42f790e5-ecaa-431e-b501-a47782e90fe8" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/IMPLEMENTATION.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/IMPLEMENTATION.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/impl_sections/04_tasks_phase1.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/impl_sections/04_tasks_phase1.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/pyproject.toml" beforeDir="false" afterPath="$PROJECT_DIR$/pyproject.toml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/agent_loop.egg-info/SOURCES.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/agent_loop.egg-info/SOURCES.txt" afterDir="false" />
-    </list>
+    <list default="true" id="42f790e5-ecaa-431e-b501-a47782e90fe8" name="Changes" comment="" />
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -273,7 +267,7 @@
       <option name="presentableId" value="Default" />
       <updated>1784721410089</updated>
       <workItem from="1784721976039" duration="71000" />
-      <workItem from="1784722055244" duration="8966000" />
+      <workItem from="1784722055244" duration="9512000" />
     </task>
     <servers />
   </component>
