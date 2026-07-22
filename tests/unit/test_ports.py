@@ -1,28 +1,34 @@
-"""Unit tests cho ports.py phần 1 (P2-008).
+"""Unit tests cho ports.py (P2-008 phần 1 + P2-009 phần 2).
 
 Phủ: structural runtime protocol check; async-for consumption; capability
 collection bất biến (frozenset); require pass/fail + message tất định; DTO
-round-trip; Literal validation; AST import purity (không import domain.models,
-core, infra, presentation, cli).
+round-trip; Literal validation; AST import purity (không import core, infra,
+presentation, cli); persistence port (EventStore/StateRepository) — fake
+in-memory impl thỏa Protocol, async-for read, coroutine methods, load→None.
 """
 
 import ast
 import inspect
 from collections.abc import AsyncIterator
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from agent_loop import ports as ports_module
-from agent_loop.domain.enums import AgentName, Capability
+from agent_loop.domain.enums import AgentName, Capability, EventType
 from agent_loop.domain.errors import DomainError
+from agent_loop.domain.events import Event
+from agent_loop.domain.models import Session, SessionSummary, WorkflowState
 from agent_loop.ports import (
     AgentAdapter,
     AgentChunk,
     AgentRequest,
+    EventStore,
     ProcessEvent,
     ProcessRunner,
+    StateRepository,
     require,
 )
 
@@ -157,12 +163,110 @@ def test_import_purity() -> None:
             imported.extend(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.append(node.module or "")
-    forbidden = ("domain.models", "core", "infra", "presentation", "cli")
+    # P2-009: domain.models/events ĐƯỢC phép; core/infra/presentation/cli thì không.
+    forbidden = ("core", "infra", "presentation", "cli")
     for name in imported:
         assert not any(f in name for f in forbidden), f"import bị cấm: {name}"
 
 
-def test_persistence_ports_absent() -> None:
-    """P2-009 chưa triển khai: EventStore/StateRepository chưa tồn tại."""
-    assert not hasattr(ports_module, "EventStore")
-    assert not hasattr(ports_module, "StateRepository")
+# ── P2-009: persistence ports ──
+
+
+def _now() -> datetime:
+    return datetime(2026, 7, 22, 12, 0, 0)
+
+
+def _sample_event(seq: int = 1, sid: str = "s1") -> Event:
+    return Event(seq=seq, session_id=sid, type=EventType.GOAL_SUBMITTED, timestamp=_now())
+
+
+def _sample_session(sid: str = "s1") -> Session:
+    return Session(
+        id=sid,
+        goal="g",
+        project_dir=Path("/tmp/proj"),
+        workflow_state=WorkflowState(workflow_name="default", workflow_version="1.0"),
+        created_at=_now(),
+        updated_at=_now(),
+    )
+
+
+class _FakeEventStore:
+    def __init__(self) -> None:
+        self._events: dict[str, list[Event]] = {}
+
+    async def append(self, event: Event) -> None:
+        self._events.setdefault(event.session_id, []).append(event)
+
+    def read(self, session_id: str) -> AsyncIterator[Event]:
+        async def _gen() -> AsyncIterator[Event]:
+            for e in self._events.get(session_id, []):
+                yield e
+
+        return _gen()
+
+    async def last_seq(self, session_id: str) -> int:
+        events = self._events.get(session_id, [])
+        return events[-1].seq if events else 0
+
+
+class _FakeStateRepository:
+    def __init__(self) -> None:
+        self._sessions: dict[str, Session] = {}
+
+    async def save(self, session: Session) -> None:
+        self._sessions[session.id] = session
+
+    async def load(self, session_id: str) -> Session | None:
+        return self._sessions.get(session_id)
+
+    async def list_sessions(self) -> list[SessionSummary]:
+        return [
+            SessionSummary(id=s.id, goal=s.goal, state=s.state, updated_at=s.updated_at)
+            for s in self._sessions.values()
+        ]
+
+
+def test_persistence_structural_runtime_checks() -> None:
+    assert isinstance(_FakeEventStore(), EventStore)
+    assert isinstance(_FakeStateRepository(), StateRepository)
+
+    class _Missing:
+        pass
+
+    assert not isinstance(_Missing(), EventStore)
+    assert not isinstance(_Missing(), StateRepository)
+
+
+async def test_event_store_append_and_read() -> None:
+    store = _FakeEventStore()
+    await store.append(_sample_event(1))
+    await store.append(_sample_event(2))
+    events = [e async for e in store.read("s1")]
+    assert [e.seq for e in events] == [1, 2]
+    assert await store.last_seq("s1") == 2
+
+
+async def test_event_store_unknown_session() -> None:
+    store = _FakeEventStore()
+    assert [e async for e in store.read("nope")] == []
+    assert await store.last_seq("nope") == 0
+
+
+async def test_state_repository_save_load_list() -> None:
+    repo = _FakeStateRepository()
+    await repo.save(_sample_session("s1"))
+    loaded = await repo.load("s1")
+    assert loaded is not None and loaded.id == "s1"
+    summaries = await repo.list_sessions()
+    assert [s.id for s in summaries] == ["s1"]
+
+
+async def test_state_repository_load_missing_returns_none() -> None:
+    repo = _FakeStateRepository()
+    assert await repo.load("missing") is None
+
+
+def test_persistence_protocols_have_docstrings() -> None:
+    assert (EventStore.__doc__ or "").strip()
+    assert (StateRepository.__doc__ or "").strip()
