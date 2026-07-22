@@ -8,7 +8,6 @@ thuần (không import core/infra/ports/... , không emit event, không đụng 
 
 import ast
 import inspect
-from pathlib import Path
 
 import pytest
 
@@ -136,8 +135,3 @@ def test_module_pure_imports_only_domain() -> None:
     assert "make_event" not in names
     assert "Event" not in names
     assert "Session" not in names
-
-
-def test_p2_008_ports_absent() -> None:
-    ports = Path(sm_module.__file__).parent.parent / "ports.py"
-    assert not ports.exists(), "ports.py (P2-008) chưa được triển khai"
