@@ -1,0 +1,11 @@
+typer
+textual
+pydantic
+pyyaml
+anyio
+
+[dev]
+pytest
+pytest-asyncio
+ruff
+mypy

@@ -1,0 +1,16 @@
+pyproject.toml
+src/agent_loop/__init__.py
+src/agent_loop/__main__.py
+src/agent_loop.egg-info/PKG-INFO
+src/agent_loop.egg-info/SOURCES.txt
+src/agent_loop.egg-info/dependency_links.txt
+src/agent_loop.egg-info/entry_points.txt
+src/agent_loop.egg-info/requires.txt
+src/agent_loop.egg-info/top_level.txt
+src/agent_loop/core/__init__.py
+src/agent_loop/domain/__init__.py
+src/agent_loop/infra/__init__.py
+src/agent_loop/infra/agents/__init__.py
+src/agent_loop/infra/persistence/__init__.py
+src/agent_loop/presentation/__init__.py
+src/agent_loop/presentation/tui/__init__.py
