@@ -1,15 +1,10 @@
-"""Module entry point: ``python -m agent_loop``.
+"""Module entry point: ``python -m agent_loop`` → Typer CLI (``agent_loop.cli:main``).
 
-Tạm thời in version để entry point chạy được (P1-002 AC2). P1-003 sẽ gắn
-Typer CLI thật (``agent_loop.cli:main``).
+Resolves AN-4: uỷ quyền thực thi module cho CLI, để ``python -m agent_loop`` và
+console script ``agent-loop`` cho kết quả giống hệt.
 """
 
-from agent_loop import __version__
-
-
-def _main() -> None:
-    print(f"agent-loop {__version__}")
-
+from agent_loop.cli import main
 
 if __name__ == "__main__":
-    _main()
+    main()
