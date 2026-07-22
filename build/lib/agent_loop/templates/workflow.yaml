@@ -1,0 +1,9 @@
+workflow:
+  name: default
+  version: "1.0"
+  steps:
+    - {name: planner,   agent: codex,  capability: plan,      prompt_id: planner,   required_approval: true}
+    - {name: implement, agent: claude, capability: implement, prompt_id: implement, on_fail: retry, max_retries: 2}
+    - {name: checks,    agent: codex,  capability: review,    prompt_id: review,    on_fail: pause}   # bước hệ thống (CheckRunner)
+    - {name: review,    agent: codex,  capability: review,    prompt_id: review}
+    - {name: fix,       agent: claude, capability: implement, prompt_id: fix,       on_fail: retry, max_retries: 3}

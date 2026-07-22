@@ -1,0 +1,7 @@
+policy:
+  allow_git_commit: false
+  allow_git_push: false
+  allow_delete: false
+  allow_network: false
+  allow_shell: true
+  allow_write_file: true
