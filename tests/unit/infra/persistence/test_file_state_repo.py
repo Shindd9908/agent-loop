@@ -218,9 +218,3 @@ async def test_save_does_not_mutate_session(tmp_path: Path) -> None:
     before = session.model_dump_json()
     await repo.save(session)
     assert session.model_dump_json() == before
-
-
-def test_p3_005_artifact_manager_absent() -> None:
-    """P3-005 chưa triển khai."""
-    path = Path(__file__).parents[4] / "src" / "agent_loop" / "core" / "artifact_manager.py"
-    assert not path.exists(), "artifact_manager.py (P3-005) chưa nên tồn tại"
