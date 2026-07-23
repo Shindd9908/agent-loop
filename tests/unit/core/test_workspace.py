@@ -1,17 +1,35 @@
-"""Unit tests cho WorkspaceManager (P3-001) — dùng tmp_path.
+"""Unit tests cho WorkspaceManager (P3-001 + P3-002) — dùng tmp_path.
 
 Phủ: path tương đối chính xác của mọi helper; helper thuần không tạo path;
 ensure_session tạo đúng cấu trúc + idempotent + không tạo file persistence,
 không tạo windows/<n>; write_temp tạo root/tmp/, ghi UTF-8, ghi đè; AST
-dependency-purity; không có method git/checkpoint (P3-002).
+dependency-purity; git wrapper (P3-002) — clean/dirty/diff, non-git safe values,
+git unavailable safe values, checkpoint_commit raise NotImplementedError.
 """
 
 import ast
 import inspect
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from agent_loop.core import workspace as workspace_module
 from agent_loop.core.workspace import WorkspaceManager
+
+_HAS_GIT = shutil.which("git") is not None
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo, capture_output=True, text=True, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@t.test"], cwd=repo, capture_output=True, check=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "t"], cwd=repo, capture_output=True, check=True
+    )
 
 
 def _ws(tmp_path: Path) -> WorkspaceManager:
@@ -108,7 +126,72 @@ def test_module_imports_only_stdlib(tmp_path: Path) -> None:
         assert not any(f in mod for f in forbidden), f"import bị cấm: {mod}"
 
 
-def test_no_git_or_checkpoint_methods() -> None:
-    """P3-002 chưa triển khai: không có method git/checkpoint."""
-    for attr in ("git_diff", "git_is_dirty", "checkpoint_commit"):
-        assert not hasattr(WorkspaceManager, attr), f"{attr} thuộc P3-002"
+@pytest.mark.skipif(not _HAS_GIT, reason="git không có sẵn")
+def test_git_clean_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "proj"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("hello", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True, check=True)
+    ws = WorkspaceManager(root=repo / ".agent-loop")
+    assert ws.git_is_dirty() is False
+    assert ws.git_diff() == ""
+
+
+@pytest.mark.skipif(not _HAS_GIT, reason="git không có sẵn")
+def test_git_modified_tracked_file(tmp_path: Path) -> None:
+    repo = tmp_path / "proj"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("hello", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True, check=True)
+    (repo / "a.txt").write_text("changed", encoding="utf-8")
+    ws = WorkspaceManager(root=repo / ".agent-loop")
+    assert ws.git_is_dirty() is True
+    assert "a.txt" in ws.git_diff()
+
+
+def test_git_non_repo_safe_values(tmp_path: Path) -> None:
+    """Thư mục không phải git repo → giá trị an toàn, không crash."""
+    ws = WorkspaceManager(root=tmp_path / "plain" / ".agent-loop")
+    assert ws.git_is_dirty() is False
+    assert ws.git_diff() == ""
+
+
+def test_git_unavailable_safe_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """git executable không có → giá trị an toàn (mô phỏng qua monkeypatch)."""
+
+    def _raise(*args: object, **kwargs: object) -> object:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(workspace_module.subprocess, "run", _raise)
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    assert ws.git_is_dirty() is False
+    assert ws.git_diff() == ""
+
+
+def test_git_uses_project_root_as_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """cwd truyền cho subprocess phải là self.root.parent (project root)."""
+    seen: dict[str, object] = {}
+
+    class _Result:
+        returncode = 0
+        stdout = ""
+
+    def _fake_run(cmd: object, **kwargs: object) -> _Result:
+        seen["cwd"] = kwargs.get("cwd")
+        seen["shell"] = kwargs.get("shell", False)
+        return _Result()
+
+    monkeypatch.setattr(workspace_module.subprocess, "run", _fake_run)
+    root = tmp_path / "proj" / ".agent-loop"
+    ws = WorkspaceManager(root=root)
+    ws.git_diff()
+    assert seen["cwd"] == root.parent
+    assert seen["shell"] is False
+
+
+def test_checkpoint_commit_raises_not_implemented(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    with pytest.raises(NotImplementedError):
+        ws.checkpoint_commit("label")

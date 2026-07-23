@@ -5,13 +5,15 @@ Sở hữu layout đĩa `.agent-loop/` (§2): tính path + tạo cấu trúc th�
 presentation/cli/pydantic (giữ đúng vai trò collaborator concrete ở core, §1.1).
 
 Phần 1 (P3-001): path helper (thuần, không tạo file) + `ensure_session` +
-`write_temp`. Git wrapper + `checkpoint_commit` là phần 2 (P3-002).
+`write_temp`. Phần 2 (P3-002): git wrapper read-only (`git_diff`/`git_is_dirty`,
+subprocess đồng bộ, cwd = project root) + `checkpoint_commit` (stub roadmap R6).
 
 Bảo mật (quan sát, không phải nợ kỹ thuật ở MVP): `session_id`/`name`/`window`
 được nội suy thẳng vào path, KHÔNG sanitize — giả định input do hệ thống sinh
 (SessionService), không phải user nhập trực tiếp.
 """
 
+import subprocess
 from pathlib import Path
 
 _SESSIONS = "sessions"
@@ -73,3 +75,45 @@ class WorkspaceManager:
         path = tmp_dir / name
         path.write_text(data, encoding="utf-8")
         return path
+
+    # ── git wrapper (chỉ đọc; project root = self.root.parent) ──
+
+    def git_diff(self) -> str:
+        """`git diff` (unstaged, tracked files) tại project root; "" nếu lỗi/không phải repo."""
+        try:
+            result = subprocess.run(
+                ["git", "diff"],
+                cwd=self.root.parent,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if result.returncode != 0:
+            return ""
+        return result.stdout
+
+    def git_is_dirty(self) -> bool:
+        """True nếu `git status --porcelain` có output; False nếu sạch/lỗi/không phải repo."""
+        try:
+            result = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=self.root.parent,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode != 0:
+            return False
+        return result.stdout.strip() != ""
+
+    def checkpoint_commit(self, label: str) -> str:
+        """(roadmap R6) git-snapshot để undo — chưa hiện thực ở MVP (§11.2).
+
+        Undo tự động qua git checkpoint là roadmap; MVP chỉ cảnh báo khi working
+        tree dirty. Không chạy git, không stage, không commit.
+        """
+        raise NotImplementedError("checkpoint_commit: roadmap R6 (git-snapshot undo)")
