@@ -171,8 +171,3 @@ def test_no_domain_models_import() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module)
     assert not any("domain.models" in m for m in modules), modules
-
-
-def test_fake_adapter_absent() -> None:
-    fake = Path(claude_module.__file__).parent / "fake_adapter.py"
-    assert not fake.exists(), "fake_adapter.py (P4-005) chưa nên tồn tại"
