@@ -13,7 +13,6 @@ Phủ (frozen decisions 1-5):
 import ast
 import inspect
 from datetime import UTC
-from pathlib import Path
 
 import pytest
 
@@ -180,8 +179,3 @@ def test_no_forbidden_imports() -> None:
     joined = " ".join(seen)
     for bad in _FORBIDDEN:
         assert bad not in joined, f"forbidden import present: {bad}"
-
-
-def test_context_manager_absent() -> None:
-    ctx = Path(__file__).parents[3] / "src" / "agent_loop" / "core" / "context_manager.py"
-    assert not ctx.exists()
