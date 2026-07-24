@@ -5,6 +5,7 @@ P1-008: hoàn tất ``init`` — scaffold ``.agent-loop/`` + ``prompts/`` từ t
 (P1-007), idempotent (không ghi đè trừ ``--force``).
 """
 
+import asyncio
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -13,6 +14,9 @@ from typing import Annotated
 import typer
 
 from agent_loop import __version__
+from agent_loop.container import build_resume_service
+from agent_loop.core.config import ConfigLoader
+from agent_loop.domain.errors import DomainError
 
 app = typer.Typer(
     add_completion=False,
@@ -97,6 +101,34 @@ def init(
     for path in skipped:
         typer.echo(f"đã tồn tại, bỏ qua (dùng --force để ghi đè): {path}")
     typer.echo(f"init hoàn tất tại {runtime}")
+
+
+@app.command()
+def resume(
+    session_id: Annotated[
+        str,
+        typer.Argument(help="ID session cần resume."),
+    ],
+    project_dir: Annotated[
+        Path | None,
+        typer.Argument(help="Thư mục dự án (mặc định: cwd)."),
+    ] = None,
+) -> None:
+    """Load-only resume: nạp snapshot → reconcile state từ event log, in ra state.
+
+    KHÔNG chạy Orchestrator, KHÔNG gọi agent/checks/prompts, KHÔNG emit event,
+    KHÔNG lưu Session (P8-004). Chỉ inspect + reconcile + in.
+    """
+    target = project_dir if project_dir is not None else Path.cwd()
+    config = ConfigLoader().load(target)
+    service = build_resume_service(config, target, session_id)
+    try:
+        session = asyncio.run(service.resume(session_id))
+    except DomainError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Session: {session.id}")
+    typer.echo(f"State: {session.state.value}")
 
 
 def main() -> None:
