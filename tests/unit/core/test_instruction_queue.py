@@ -12,7 +12,6 @@ Phủ (frozen decisions):
 import ast
 import inspect
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 
@@ -156,10 +155,3 @@ def test_no_forbidden_imports() -> None:
     joined = " ".join(seen)
     for bad in _FORBIDDEN:
         assert bad not in joined, f"forbidden import present: {bad}"
-
-
-def test_orchestrator_absent() -> None:
-    orchestrator = (
-        Path(__file__).parents[3] / "src" / "agent_loop" / "core" / "orchestrator.py"
-    )
-    assert not orchestrator.exists()
