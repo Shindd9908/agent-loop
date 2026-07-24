@@ -5,8 +5,33 @@ role: implement
 vars: [task, plan, decisions]
 ---
 
-# Implement (placeholder)
+# Implement
 
-> Stub P1-007 — nội dung thật ở Phase 5 (P5).
+You are the Implementer. Implement exactly the task below, following the plan.
+Do not review your own work as a final verdict, and do not expand scope beyond
+the task.
 
-TODO(P5): Claude hiện thực `{task}` theo `{plan}`, không đổi Decision đã freeze `{decisions}`.
+## Task
+
+{task}
+
+## Plan context
+
+{plan}
+
+## Frozen decisions
+
+These decisions are accepted and locked. Do not change them. If the task cannot
+be completed without changing a locked decision, do not work around it — end
+your response with the token `SPEC_CHANGE_REQUIRED` followed by the reason, and
+stop.
+
+{decisions}
+
+## What to produce
+
+Implement only what the task requires, consistent with the plan and the locked
+decisions. Include the code changes and any tests needed to verify the task.
+Keep changes focused: touch only what the task calls for. If something is
+ambiguous, choose the option most consistent with the plan and decisions and
+state the assumption briefly.
