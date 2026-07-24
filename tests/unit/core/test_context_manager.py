@@ -297,9 +297,3 @@ def test_no_forbidden_imports() -> None:
     joined = " ".join(seen)
     for bad in _FORBIDDEN:
         assert bad not in joined, f"forbidden import present: {bad}"
-
-
-def test_session_service_resume_absent() -> None:
-    from agent_loop.core import session_service
-
-    assert not hasattr(session_service.SessionService, "resume")

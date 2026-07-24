@@ -11,13 +11,18 @@ from pathlib import Path
 
 import pytest
 
-from agent_loop.core.config import AppConfig
+from agent_loop.core.agent_session import AgentSessionRegistry
+from agent_loop.core.artifact_manager import ArtifactManager
+from agent_loop.core.config import AppConfig, ContextConfig
+from agent_loop.core.context_manager import ContextManager
 from agent_loop.core.session_service import SessionService
 from agent_loop.core.workspace import WorkspaceManager
-from agent_loop.domain.enums import State
+from agent_loop.domain.enums import EventType, State
 from agent_loop.domain.errors import DomainError
+from agent_loop.domain.events import Event, make_event
 from agent_loop.domain.models import PolicyConfig, WorkflowState
 from agent_loop.infra.persistence.file_state_repo import FileStateRepository
+from agent_loop.infra.persistence.jsonl_event_store import JsonlEventStore
 from agent_loop.ports import StateRepository
 
 
@@ -25,6 +30,37 @@ def _service(tmp_path: Path) -> SessionService:
     ws = WorkspaceManager(root=tmp_path / ".agent-loop")
     repo = FileStateRepository(ws)
     return SessionService(ws, repo)
+
+
+def _resume_service(tmp_path: Path) -> SessionService:
+    """SessionService wired with a real EventStore + ContextManager for resume."""
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    repo = FileStateRepository(ws)
+    store = JsonlEventStore(ws)
+    ctx = ContextManager(
+        workspace=ws,
+        artifacts=ArtifactManager(ws, "unused"),
+        registry=AgentSessionRegistry("unused"),
+        config=ContextConfig(),
+    )
+    return SessionService(ws, repo, event_store=store, context_manager=ctx)
+
+
+def _event(session_id: str, seq: int, event_type: EventType, **payload: object) -> Event:
+    return make_event(
+        seq=seq,
+        session_id=session_id,
+        type=event_type,
+        timestamp=datetime.now(UTC),
+        payload=payload or None,
+    )
+
+
+async def _seed(tmp_path: Path, *events: Event) -> None:
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    store = JsonlEventStore(ws)
+    for event in events:
+        await store.append(event)
 
 
 async def test_create_produces_idle_state(tmp_path: Path) -> None:
@@ -132,3 +168,163 @@ def test_depends_on_state_repository_port() -> None:
     assert issubclass(FileStateRepository, StateRepository) or isinstance(
         FileStateRepository.__new__(FileStateRepository), StateRepository
     )
+
+
+# ── resume (P8-003) ────────────────────────────────────────────────────────
+
+
+async def test_resume_missing_snapshot_raises(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    with pytest.raises(DomainError) as exc:
+        await svc.resume("nope")
+    assert str(exc.value) == "Session not found: nope"
+
+
+async def test_resume_empty_event_log_returns_snapshot_state(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())  # IDLE, no events
+    resumed = await svc.resume(created.id)
+    assert resumed.state is State.IDLE
+    assert resumed.id == created.id
+
+
+async def test_resume_verify_failure_raises(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    # Duplicate seq → ContextManager.verify() returns False.
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+        _event(created.id, 1, EventType.STATE_CHANGED, src="planning", dst="implementing"),
+    )
+    with pytest.raises(DomainError) as exc:
+        await svc.resume(created.id)
+    assert "drift" in str(exc.value)
+
+
+async def test_resume_single_state_changed(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.state is State.PLANNING
+
+
+async def test_resume_multiple_state_changed_uses_last(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+        _event(created.id, 2, EventType.STATE_CHANGED, src="planning", dst="implementing"),
+        _event(created.id, 3, EventType.STATE_CHANGED, src="implementing", dst="checking"),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.state is State.CHECKING
+
+
+async def test_resume_is_idempotent(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+        _event(created.id, 2, EventType.STATE_CHANGED, src="planning", dst="implementing"),
+    )
+    first = await svc.resume(created.id)
+    second = await svc.resume(created.id)
+    assert first.state is State.IMPLEMENTING
+    assert second.state is State.IMPLEMENTING
+
+
+async def test_resume_plan_produced_does_not_mutate_plan(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.PLAN_PRODUCED),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.plan is None  # snapshot had no plan; PLAN_PRODUCED is audit-only
+
+
+async def test_resume_review_produced_does_not_mutate_reviews(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.REVIEW_PRODUCED),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.reviews == []
+
+
+async def test_resume_checks_ran_does_not_mutate_last_checks(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.CHECKS_RAN),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.last_checks == []
+
+
+async def test_resume_instruction_events_do_not_mutate_pending(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.INSTRUCTION_ENQUEUED),
+        _event(created.id, 2, EventType.INSTRUCTION_MERGED),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.pending_instructions == []
+
+
+async def test_resume_audit_only_events_do_not_change_state(tmp_path: Path) -> None:
+    svc = _resume_service(tmp_path)
+    created = await svc.create("g", tmp_path, AppConfig())
+    # A batch of audit-only events with no STATE_CHANGED leaves state at snapshot.
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.GOAL_SUBMITTED),
+        _event(created.id, 2, EventType.PLAN_PRODUCED),
+        _event(created.id, 3, EventType.IMPLEMENTATION_DONE),
+        _event(created.id, 4, EventType.CHECKS_RAN),
+        _event(created.id, 5, EventType.REVIEW_PRODUCED),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.state is State.IDLE
+
+
+async def test_resume_does_not_save_snapshot(tmp_path: Path) -> None:
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    repo = FileStateRepository(ws)
+    store = JsonlEventStore(ws)
+    ctx = ContextManager(
+        workspace=ws,
+        artifacts=ArtifactManager(ws, "unused"),
+        registry=AgentSessionRegistry("unused"),
+        config=ContextConfig(),
+    )
+    svc = SessionService(ws, repo, event_store=store, context_manager=ctx)
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+    )
+    await svc.resume(created.id)
+    # R8: resume must not persist — on-disk snapshot still reflects IDLE.
+    reloaded = await svc.load(created.id)
+    assert reloaded.state is State.IDLE
+
+
+async def test_resume_requires_event_store_and_context_manager(tmp_path: Path) -> None:
+    svc = _service(tmp_path)  # no event_store / context_manager wired
+    created = await svc.create("g", tmp_path, AppConfig())
+    with pytest.raises(DomainError):
+        await svc.resume(created.id)

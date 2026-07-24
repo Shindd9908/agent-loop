@@ -1,11 +1,20 @@
-"""SessionService — tạo/nạp session, điều phối persistence (P3-006).
+"""SessionService — tạo/nạp/resume session, điều phối persistence (P3-006, P8-003).
 
 `create` dựng `Session` mới (id ổn định, `state=IDLE`, `workflow_state` khởi tạo,
 snapshot config/policy) → `ensure_session` → `StateRepository.save`. `load` nạp
-qua `StateRepository.load`; thiếu → `DomainError` thông điệp tất định.
+qua `StateRepository.load`; thiếu → `DomainError` thông điệp tất định. `resume`
+(P8-003) nạp snapshot → verify cấu trúc → fold event log reconcile `state`.
 
-Phụ thuộc **port** `StateRepository` (inject) + `WorkspaceManager` — không phụ
-thuộc impl cụ thể (§12.2, AC3). `resume` thuộc Phase 8, không làm ở đây.
+Phụ thuộc **port** `StateRepository`/`EventStore` (inject) + `WorkspaceManager` +
+`ContextManager` (verify) — không phụ thuộc impl cụ thể (§12.2, AC3).
+
+Resume (P8-003, snapshot-based reconcile — DESIGN §2 line 619):
+- Snapshot là nguồn chính MỌI field; event log CHỈ để reconcile `state` (R1).
+- Fold TOÀN BỘ log, idempotent; KHÔNG tail-detection (R3). Chỉ `STATE_CHANGED`
+  cập nhật `session.state = payload["dst"]`; mọi event khác audit-only (R4).
+- Thiếu snapshot → DomainError, KHÔNG dựng lại từ event (R5).
+- `ContextManager.verify` False → DomainError (R6). KHÔNG emit/publish/save (R7/R8).
+- KHÔNG rebuild AgentSessionRegistry (R9) — composition root lo.
 """
 
 from datetime import UTC, datetime
@@ -13,11 +22,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from agent_loop.core.config import AppConfig
+from agent_loop.core.context_manager import ContextManager
 from agent_loop.core.workspace import WorkspaceManager
-from agent_loop.domain.enums import State
+from agent_loop.domain.enums import EventType, State
 from agent_loop.domain.errors import DomainError
 from agent_loop.domain.models import PolicyConfig, Session, WorkflowState
-from agent_loop.ports import StateRepository
+from agent_loop.ports import EventStore, StateRepository
 
 _DEFAULT_WORKFLOW_NAME = "default"
 _DEFAULT_WORKFLOW_VERSION = "1"
@@ -26,9 +36,18 @@ _DEFAULT_WORKFLOW_VERSION = "1"
 class SessionService:
     """Tạo/nạp `Session` qua `StateRepository` port + `WorkspaceManager`."""
 
-    def __init__(self, workspace: WorkspaceManager, state_repo: StateRepository) -> None:
+    def __init__(
+        self,
+        workspace: WorkspaceManager,
+        state_repo: StateRepository,
+        *,
+        event_store: EventStore | None = None,
+        context_manager: ContextManager | None = None,
+    ) -> None:
         self.workspace = workspace
         self.state_repo = state_repo
+        self._event_store = event_store
+        self._context_manager = context_manager
 
     async def create(self, goal: str, project_dir: Path, config: AppConfig) -> Session:
         """Dựng `Session` mới (IDLE), tạo thư mục, lưu snapshot; trả `Session` đã lưu."""
@@ -60,4 +79,25 @@ class SessionService:
         session = await self.state_repo.load(session_id)
         if session is None:
             raise DomainError(f"Session not found: {session_id}")
+        return session
+
+    async def resume(self, session_id: str) -> Session:
+        """Snapshot-based resume (P8-003): load snapshot → verify → fold `state`.
+
+        Snapshot là nguồn chính (R1); event log CHỈ reconcile `state`. Fold TOÀN
+        BỘ log (R3, idempotent): chỉ `STATE_CHANGED` set `session.state =
+        payload["dst"]`, mọi event khác audit-only (R4). Thiếu snapshot →
+        DomainError (R5); `verify` False → DomainError (R6). KHÔNG emit/save (R7/R8).
+        """
+        if self._event_store is None or self._context_manager is None:
+            raise DomainError("resume requires event_store and context_manager")
+        session = await self.state_repo.load(session_id)
+        if session is None:
+            raise DomainError(f"Session not found: {session_id}")
+        events = [event async for event in self._event_store.read(session_id)]
+        if not self._context_manager.verify(session, events):
+            raise DomainError(f"Session snapshot drift detected: {session_id}")
+        for event in events:
+            if event.type is EventType.STATE_CHANGED:
+                session.state = State(str(event.payload["dst"]))
         return session
