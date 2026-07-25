@@ -666,3 +666,165 @@ def test_container_build_app_wires_all_callbacks(tmp_path: Path) -> None:
     assert app._on_continue is not None
     assert app._on_abort is not None
     assert app._on_inject is not None
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 6. Error surface (P10-006)
+# ══════════════════════════════════════════════════════════════════════════
+def _project_without_workflow(tmp_path: Path) -> Path:
+    """Project THIẾU `.agent-loop/workflow.yaml` (prompts vẫn có)."""
+    runtime = tmp_path / ".agent-loop"
+    runtime.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_TEMPLATES / "prompts", tmp_path / "prompts")
+    return tmp_path
+
+
+def _wire_without_workflow(tmp_path: Path) -> tuple[Container, AgentLoopApp]:
+    container = build(_config(), _project_without_workflow(tmp_path))
+    container.process_runner = _FakeRunner((0,))
+    container.build_codex_adapter = lambda: FakeAdapter(  # type: ignore[method-assign]
+        [_plan_turn()], name=AgentName.CODEX, capabilities=_CODEX_CAPS
+    )
+    container.build_claude_adapter = lambda: FakeAdapter(  # type: ignore[method-assign]
+        [_impl_turn()], name=AgentName.CLAUDE, capabilities=_CLAUDE_CAPS
+    )
+    return container, build_app(container)
+
+
+async def test_missing_workflow_shows_visible_error(tmp_path: Path) -> None:
+    """workflow.yaml thiếu → KHÔNG im lặng: StateBadge hiện ERROR (rule 7)."""
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is not None
+        assert "Workflow file not found" in app.error
+        assert str(app.state_badge.render()).startswith("ERROR: ")
+
+
+async def test_missing_workflow_error_names_domain_error(tmp_path: Path) -> None:
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is not None
+        assert app.error.startswith("DomainError: ")
+
+
+async def test_missing_workflow_leaves_view_model_neutral(tmp_path: Path) -> None:
+    """Lỗi render KHÔNG chạm read-model: ViewModel/Timeline vẫn trung tính."""
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.view_model.phase is State.IDLE
+        assert app.view_model.timeline == []
+        assert app.timeline_panel.row_count == 0
+
+
+async def test_missing_workflow_emits_no_event(tmp_path: Path) -> None:
+    """Lỗi UI KHÔNG đi qua EventBus (rule 2)."""
+    container, app = _wire_without_workflow(tmp_path)
+    seen: list[Event] = []
+
+    async def spy(event: Event) -> None:
+        seen.append(event)
+
+    container.event_bus.subscribe(spy)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is not None
+        assert seen == []
+
+
+async def test_error_surface_writes_nothing_to_disk(tmp_path: Path) -> None:
+    """Chuỗi lỗi là TẠM: không file nào chứa nó (không persist)."""
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is not None
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert "ERROR:" not in path.read_text(encoding="utf-8", errors="ignore")
+
+
+async def test_repeated_identical_failures_stay_stable(tmp_path: Path) -> None:
+    """Hai goal lỗi giống nhau → thông điệp giống nhau, không nhân bản/không kẹt."""
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "first")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        first = app.error
+
+        await _submit(pilot, "second")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        second = app.error
+
+    assert first is not None
+    assert second == first
+    assert str(app.state_badge.render()).count("ERROR:") == 1
+
+
+async def test_successful_run_after_failure_clears_error(tmp_path: Path) -> None:
+    """Chuỗi lỗi → thành công: goal mới xóa lỗi và chạy tới DONE (rule 3)."""
+    container = build(_config(), _project_without_workflow(tmp_path))
+    container.process_runner = _FakeRunner((0,))
+    container.build_codex_adapter = lambda: FakeAdapter(  # type: ignore[method-assign]
+        [_plan_turn(), _review_turn()], name=AgentName.CODEX, capabilities=_CODEX_CAPS
+    )
+    container.build_claude_adapter = lambda: FakeAdapter(  # type: ignore[method-assign]
+        [_impl_turn()], name=AgentName.CLAUDE, capabilities=_CLAUDE_CAPS
+    )
+    app = build_app(container)
+
+    async with app.run_test() as pilot:
+        await _submit(pilot, "will fail")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is not None
+
+        # Sửa nguyên nhân: đặt workflow.yaml vào đúng chỗ rồi thử lại.
+        shutil.copy(_TEMPLATES / "workflow.yaml", tmp_path / ".agent-loop" / "workflow.yaml")
+
+        await _submit(pilot, "will pass")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        runner = _runner_of(app)
+
+    assert app.error is None
+    assert runner.session is not None
+    assert runner.session.state is State.DONE
+    assert render_state(app.view_model) == "Phase: done"
+    assert str(app.state_badge.render()) == "Phase: done"
+
+
+async def test_happy_path_never_shows_error(tmp_path: Path) -> None:
+    """Run thành công: `error` là None, StateBadge y như trước (rule 6)."""
+    _, app, _ = _happy(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.error is None
+        assert str(app.state_badge.render()) == render_state(app.view_model)
+
+
+async def test_error_does_not_block_later_user_actions(tmp_path: Path) -> None:
+    """Lỗi rồi → runner vẫn nhận goal mới (busy đã hạ, không kẹt — R1)."""
+    _, app = _wire_without_workflow(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        runner = _runner_of(app)
+        assert runner.busy is False
+        assert app.error is not None
