@@ -174,16 +174,17 @@ async def _submit(pilot: object, text: str) -> None:
     await pilot.pause()  # type: ignore[attr-defined]
 
 
-async def _action(pilot: object, name: str) -> None:
-    """Kích hoạt action WAITING_FOR_USER của App.
+_ACTION_KEYS = {"approve": "ctrl+p", "continue": "ctrl+r", "abort": "ctrl+q"}
 
-    Không dùng `pilot.press("ctrl+a")`: khi `GoalInput` đang focus, `Input` của
-    Textual đã bind ctrl+a (home) / ctrl+x (cut) / ctrl+r, nên key không nổi lên
-    tới BINDINGS của App. Gọi trực tiếp action của App qua `run_action` — đúng
-    đường dẫn Textual dùng khi binding khớp ở tầng App.
+
+async def _action(pilot: object, name: str) -> None:
+    """Kích hoạt action WAITING_FOR_USER bằng KEY THẬT (P10-005A).
+
+    Trước P10-005A phải gọi `run_action` vì ctrl+a/ctrl+x bị `Input` của Textual
+    chiếm. Bindings mới (ctrl+p/ctrl+r/ctrl+q + `priority=True`) nổi lên tới App
+    ngay cả khi `GoalInput` đang focus, nên test đi đúng đường người dùng thật.
     """
-    app = pilot.app  # type: ignore[attr-defined]
-    await app.run_action(name)
+    await pilot.press(_ACTION_KEYS[name])  # type: ignore[attr-defined]
     await pilot.pause()  # type: ignore[attr-defined]
 
 
@@ -416,7 +417,7 @@ async def test_user_action_without_paused_session_is_ignored(tmp_path: Path) -> 
     _, app, _ = _happy(tmp_path)
     async with app.run_test() as pilot:
         runner = _runner_of(app)
-        for key in ("ctrl+a", "ctrl+r", "ctrl+x"):
+        for key in ("ctrl+p", "ctrl+r", "ctrl+q"):
             await pilot.press(key)
         await pilot.pause()
         assert runner.orchestrator is None
@@ -484,18 +485,72 @@ async def test_completed_run_permits_new_goal(tmp_path: Path) -> None:
         await _submit(pilot, "second")
         await app.workers.wait_for_complete()
         second = runner.session
-    # Goal thứ hai ĐƯỢC nhận (busy đã hạ) và tạo session MỚI.
+    # Goal thứ hai ĐƯỢC nhận (busy đã hạ), tạo session MỚI và chạy tới DONE.
+    # P10-005A: `App.reset_view()` thay `Timeline` trong builder TRƯỚC khi phát
+    # `on_goal`, nên event đầu của session hai không còn đụng `session_id` mà
+    # Timeline cũ đã ghim (trước đây DomainError trong subscriber làm vỡ
+    # `Orchestrator._emit` và run hai đứng ở IDLE).
     assert second is not None
     assert second.id != first.id
+    assert second.state is State.DONE
+    assert runner.last_error is None, runner.last_error
 
-    # BUG ĐÃ BIẾT (xem báo cáo Blockers): `ViewModelBuilder` giữ MỘT `Timeline`,
-    # `Timeline` tự ghim `session_id` ở event đầu tiên → event của session thứ hai
-    # raise DomainError trong subscriber → EventBus fail-fast → `Orchestrator._emit`
-    # vỡ → run thứ hai không chạy được (session đứng ở IDLE). Test khoá hành vi
-    # THẬT thay vì hành vi mong muốn; sửa cần `view_model.py`/`app.py` (đang freeze).
-    assert second.state is State.IDLE
-    assert isinstance(runner.last_error, DomainError)
-    assert "session mismatch" in str(runner.last_error)
+
+async def test_second_run_timeline_holds_only_second_session(tmp_path: Path) -> None:
+    """Sau reset, timeline chỉ chứa event của session đang chạy (P10-005A)."""
+    container, app, _ = _wire(
+        tmp_path,
+        codex_turns=[_plan_turn(), _review_turn(), _plan_turn(), _review_turn()],
+        claude_turns=[_impl_turn(), _impl_turn()],
+        exit_codes=(0, 0),
+    )
+    async with app.run_test() as pilot:
+        await _submit(pilot, "first")
+        await app.workers.wait_for_complete()
+        runner = _runner_of(app)
+        first = runner.session
+        assert first is not None
+        first_count = len(app.view_model.timeline)
+
+        await _submit(pilot, "second")
+        await app.workers.wait_for_complete()
+        second = runner.session
+        assert second is not None
+        nodes = app.view_model.timeline
+        rows = app.timeline_panel.row_count
+
+    second_seqs = [event.seq for event in await _events_of(container, second.id)]
+    assert [node.seq for node in nodes] == second_seqs
+    assert rows == len(second_seqs)
+    # Không phải "cộng dồn hai session": timeline mới không dài hơn tổng hai run.
+    assert len(nodes) < first_count + len(second_seqs)
+    assert app.view_model.phase is State.DONE
+
+
+async def test_new_goal_clears_previous_view_before_run(tmp_path: Path) -> None:
+    """`reset_view()` chạy TRƯỚC callback: view trung tính khi run mới bắt đầu."""
+    blocking = _BlockingAdapter()
+    _, app, _ = _wire(
+        tmp_path,
+        codex_turns=[_plan_turn(), _review_turn()],
+        claude_turns=[_impl_turn()],
+    )
+    async with app.run_test() as pilot:
+        await _submit(pilot, "first")
+        await app.workers.wait_for_complete()
+        assert app.view_model.phase is State.DONE
+        assert app.view_model.timeline != []
+
+        # Chặn planner của run hai để quan sát view NGAY sau khi submit.
+        _runner_of(app)._container.build_codex_adapter = lambda: blocking  # type: ignore[method-assign]
+        await _submit(pilot, "second")
+        assert app.view_model.timeline != []  # đã có event của session mới
+        seqs = [node.seq for node in app.view_model.timeline]
+        assert seqs == sorted(seqs)
+        assert min(seqs) == 1  # đánh số lại từ đầu ⇒ Timeline mới
+
+        blocking.gate.set()
+        await app.workers.wait_for_complete()
 
 
 async def test_cancellation_leaves_no_leaked_worker(tmp_path: Path) -> None:

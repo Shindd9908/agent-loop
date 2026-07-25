@@ -23,6 +23,15 @@ callback*, KHÔNG biết Orchestrator tồn tại.
 8. Callback KHÔNG bao giờ sửa `ViewModel`/widget — UI chỉ cập nhật khi event từ
    EventBus đi qua `_consume_event`.
 
+Reuse nhiều session + key binding (P10-005A):
+9. `reset_view()` là hành động THUẦN presentation: gọi `builder.reset()` rồi render
+   snapshot trung tính. Gọi ĐÚNG MỘT chỗ — ngay trước `on_goal` trong
+   `on_input_submitted` — để read-model sẵn sàng cho `session_id` mới. KHÔNG chạm
+   Orchestrator/Session/persistence, KHÔNG emit event, KHÔNG reset khi inject.
+10. Binding hành động: ctrl+p (approve) / ctrl+r (continue) / ctrl+q (abort), tất cả
+    `priority=True` vì `Input` đang focus xử lý key trước App. Ba key này KHÔNG đụng
+    phím sửa text của `Input`; ctrl+a/ctrl+x trả lại cho `Input` (home/cut).
+
 App KHÔNG sở hữu planning/implement/checks/review/persistence/session loading.
 KHÔNG import container, orchestrator, session_service, repository, workspace,
 artifact_manager; KHÔNG dùng asyncio.gather hay create_task.
@@ -54,10 +63,12 @@ class AgentLoopApp(App[None]):
     TITLE = "agent-loop"
 
     # Hành động WAITING_FOR_USER (P10-003) — chỉ phát callback, không gọi Orchestrator.
+    # `priority=True` (P10-005A ruling 10): `Input` đang focus xử lý key TRƯỚC App,
+    # nên binding thường không bao giờ nổi lên. Ba key này không đụng phím sửa text.
     BINDINGS = [
-        Binding("ctrl+a", "approve", "Approve"),
-        Binding("ctrl+r", "continue", "Continue"),
-        Binding("ctrl+x", "abort", "Abort"),
+        Binding("ctrl+p", "approve", "Approve", priority=True),
+        Binding("ctrl+r", "continue", "Continue", priority=True),
+        Binding("ctrl+q", "abort", "Abort", priority=True),
     ]
 
     def __init__(
@@ -139,7 +150,19 @@ class AgentLoopApp(App[None]):
                 self._on_inject(instruction)
             return
         if self._on_goal is not None:
+            self.reset_view()
             self._on_goal(text)
+
+    def reset_view(self) -> None:
+        """Dọn read-model để nhận session MỚI (P10-005A ruling 9).
+
+        Thuần presentation: thay `Timeline` trong builder rồi render snapshot trung
+        tính. KHÔNG chạm Orchestrator/Session/persistence, KHÔNG emit event. Gọi
+        TRƯỚC `on_goal` để event đầu tiên của session mới không đụng `session_id`
+        mà Timeline cũ đã ghim.
+        """
+        self.view_model = self._builder.reset()
+        self._render(self.view_model)
 
     # ── hành động WAITING_FOR_USER (P10-003) — chỉ phát callback ───────────
     def action_approve(self) -> None:

@@ -130,9 +130,9 @@ def test_apply_returns_fresh_object_each_call() -> None:
     assert first is not second
 
 
-def test_builder_exposes_only_apply() -> None:
+def test_builder_exposes_only_apply_and_reset() -> None:
     public = {name for name in dir(ViewModelBuilder) if not name.startswith("_")}
-    assert public == {"apply"}
+    assert public == {"apply", "reset"}
 
 
 # ── phase ─────────────────────────────────────────────────────────────────
@@ -403,6 +403,104 @@ def test_state_changed_invalid_dst_propagates_domain_error() -> None:
     bad = _event(1, type=EventType.STATE_CHANGED, payload={"dst": "nope"})
     with pytest.raises(DomainError, match="invalid 'dst'"):
         builder.apply(bad)
+
+
+# ── reset: session mới trong cùng builder (P10-005A) ──────────────────────
+
+
+def test_reset_returns_neutral_view_model() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_state_changed(1, State.IDLE, State.PLANNING))
+    vm = builder.reset()
+    assert vm.phase is State.IDLE
+    assert vm.running_agent is None
+    assert vm.timeline == []
+    assert vm.progress == 0.0
+    assert vm.review_issues == []
+    assert vm.checks == []
+    assert vm.context is None
+    assert vm.iteration == 0
+
+
+def test_reset_clears_running_agent() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1, agent=AgentName.CODEX))
+    assert builder.reset().running_agent is None
+    # và không "hồi sinh" ở event kế tiếp của session mới
+    assert builder.apply(_event(1, session_id="s2")).running_agent is None
+
+
+def test_reset_does_not_mutate_previous_snapshots() -> None:
+    builder = ViewModelBuilder()
+    first = builder.apply(_event(1, agent=AgentName.CODEX))
+    second = builder.apply(_state_changed(2, State.IDLE, State.PLANNING))
+    builder.reset()
+    assert [node.seq for node in first.timeline] == [1]
+    assert first.running_agent is AgentName.CODEX
+    assert [node.seq for node in second.timeline] == [1, 2]
+    assert second.phase is State.PLANNING
+
+
+def test_reset_allows_first_event_of_new_session() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    builder.reset()
+    vm = builder.apply(_event(1, session_id="s2"))
+    assert [node.seq for node in vm.timeline] == [1]
+
+
+def test_timeline_holds_only_current_session_after_reset() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    builder.apply(_event(2))
+    builder.reset()
+    vm = builder.apply(_event(7, session_id="s2"))
+    assert [node.seq for node in vm.timeline] == [7]
+
+
+def test_reset_replaces_timeline_instance() -> None:
+    builder = ViewModelBuilder()
+    before = builder._timeline
+    builder.reset()
+    assert builder._timeline is not before
+
+
+def test_mixed_session_without_reset_still_raises() -> None:
+    """reset() KHÔNG nới lỏng validate của Timeline (P9-001 ruling 8)."""
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    with pytest.raises(DomainError, match="session mismatch"):
+        builder.apply(_event(2, session_id="s2"))
+
+
+def test_mixed_session_still_raises_after_a_reset_cycle() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    builder.reset()
+    builder.apply(_event(1, session_id="s2"))
+    with pytest.raises(DomainError, match="session mismatch"):
+        builder.apply(_event(2, session_id="s3"))
+
+
+def test_reset_resets_seq_dedup_scope() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    builder.reset()
+    # seq 1 của session mới KHÔNG bị coi là trùng.
+    assert len(builder.apply(_event(1, session_id="s2")).timeline) == 1
+
+
+def test_reset_is_idempotent() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    assert builder.reset() == builder.reset()
+
+
+def test_reset_performs_no_filesystem_io(tmp_path: Path) -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1))
+    builder.reset()
+    assert list(tmp_path.iterdir()) == []
 
 
 # ── ownership / structure ─────────────────────────────────────────────────

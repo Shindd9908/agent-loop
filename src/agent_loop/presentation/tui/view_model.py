@@ -21,6 +21,18 @@ Frozen rulings (P9-002):
 7. Mỗi `apply` trả về `ViewModel` MỚI; snapshot cũ không bao giờ bị sửa; list field
    của mỗi snapshot độc lập.
 
+Reuse nhiều session (P10-005A):
+8. `reset()` là API DUY NHẤT được thêm: thay `Timeline` bằng instance mới + xóa
+   `running_agent` + trả `ViewModel()` trung tính. KHÔNG nới lỏng validate lệch
+   session của Timeline (P9-001 ruling 8) — một Timeline vẫn chỉ chứa một session;
+   sang session mới thì THAY Timeline. Không I/O, không emit, không sửa snapshot cũ.
+
+Frozen ruling bổ sung (P10-005A):
+8. `reset()` là API DUY NHẤT được thêm: thay `Timeline` bằng instance mới, xóa
+   `running_agent`, trả `ViewModel` trung tính mới. KHÔNG I/O, KHÔNG emit event,
+   KHÔNG sửa snapshot đã trả trước đó, KHÔNG nới lỏng validate mixed-session của
+   `Timeline` (một `Timeline` vẫn chỉ chứa đúng một session).
+
 Chỉ phụ thuộc pydantic + `domain` + `core.timeline`. KHÔNG import EventBus (P9-003
 sở hữu wrapper async + wiring ở composition root), ports, infra, orchestrator,
 session_service, context_manager, workspace, artifact_manager, event_store,
@@ -79,3 +91,14 @@ class ViewModelBuilder:
             running_agent=self._running_agent,
             timeline=nodes,
         )
+
+    def reset(self) -> ViewModel:
+        """Bắt đầu session mới: `Timeline` mới + xóa `running_agent` (ruling 8).
+
+        `Timeline` ghim `session_id` ở event đầu tiên (P9-001 ruling 8), nên muốn
+        fold session khác thì phải *thay* Timeline — KHÔNG nới lỏng validate đó.
+        Snapshot đã trả trước đây giữ list node riêng nên không bị ảnh hưởng.
+        """
+        self._timeline = Timeline()
+        self._running_agent = None
+        return ViewModel()

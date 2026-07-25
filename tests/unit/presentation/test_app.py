@@ -287,6 +287,167 @@ async def test_goal_submit_does_not_change_phase() -> None:
         assert app.view_model.timeline == []
 
 
+# ── key binding WAITING_FOR_USER (P10-005A ruling 10) ─────────────────────
+
+
+def _binding_map() -> dict[str, str]:
+    """key → action theo `BINDINGS` khai báo trên App."""
+    return {binding.key: binding.action for binding in AgentLoopApp.BINDINGS}
+
+
+def test_bindings_use_approved_keys() -> None:
+    assert _binding_map() == {
+        "ctrl+p": "approve",
+        "ctrl+r": "continue",
+        "ctrl+q": "abort",
+    }
+
+
+def test_old_conflicting_keys_are_not_app_bindings() -> None:
+    """ctrl+a (home) / ctrl+x (cut) thuộc `Input` — App KHÔNG được giành."""
+    keys = set(_binding_map())
+    assert "ctrl+a" not in keys
+    assert "ctrl+x" not in keys
+
+
+def test_all_bindings_have_priority() -> None:
+    """Không có priority thì `Input` đang focus tiêu thụ key trước App."""
+    assert all(binding.priority for binding in AgentLoopApp.BINDINGS)
+
+
+async def test_ctrl_p_approves_while_input_focused() -> None:
+    seen: list[str] = []
+    app = AgentLoopApp(on_approve=lambda: seen.append("approve"))
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press("ctrl+p")
+        assert seen == ["approve"]
+
+
+async def test_ctrl_r_continues_while_input_focused() -> None:
+    seen: list[str] = []
+    app = AgentLoopApp(on_continue=lambda: seen.append("continue"))
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        assert seen == ["continue"]
+
+
+async def test_ctrl_q_aborts_while_input_focused() -> None:
+    seen: list[str] = []
+    app = AgentLoopApp(on_abort=lambda: seen.append("abort"))
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press("ctrl+q")
+        assert seen == ["abort"]
+
+
+async def test_action_keys_do_not_break_text_editing() -> None:
+    """Ba key được duyệt không đụng phím sửa text; ctrl+a vẫn là `home` của Input."""
+    app = AgentLoopApp(on_approve=lambda: None)
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press(*"abc")
+        await pilot.press("ctrl+p")
+        assert app.goal_input.value == "abc"
+        await pilot.press("ctrl+a")  # Input.home
+        assert app.goal_input.cursor_position == 0
+
+
+async def test_binding_keys_without_callbacks_are_noop() -> None:
+    app = AgentLoopApp()
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.pause()
+        for key in ("ctrl+p", "ctrl+r", "ctrl+q"):
+            await pilot.press(key)
+        assert app.view_model.phase is State.IDLE
+        assert app.is_running
+
+
+# ── reset_view: nhận session mới (P10-005A ruling 9) ──────────────────────
+
+
+async def test_reset_view_clears_read_model() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_state_changed(1, State.DONE))
+        assert app.view_model.phase is State.DONE
+        app.reset_view()
+        assert app.view_model.phase is State.IDLE
+        assert app.view_model.timeline == []
+        assert app.timeline_panel.row_count == 0
+        assert render_state(app.view_model) == "Phase: idle"
+
+
+async def test_new_goal_resets_view_before_callback() -> None:
+    bus = EventBus()
+    phases: list[State] = []
+    app = AgentLoopApp(event_bus=bus)
+    app._on_goal = lambda _t: phases.append(app.view_model.phase)
+    async with app.run_test() as pilot:
+        await bus.publish(_state_changed(1, State.DONE))
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press(*"next")
+        await pilot.press("enter")
+    # callback thấy read-model ĐÃ dọn → event đầu của session mới fold được.
+    assert phases == [State.IDLE]
+
+
+async def test_new_session_events_fold_after_submit() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(on_goal=lambda _t: None, event_bus=bus)
+    async with app.run_test() as pilot:
+        await bus.publish(_event(1, session_id="s1"))
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press(*"second")
+        await pilot.press("enter")
+        await bus.publish(_event(1, session_id="s2"))
+        assert [node.seq for node in app.view_model.timeline] == [1]
+
+
+async def test_inject_does_not_reset_view() -> None:
+    """`!text` là instruction cho run ĐANG chạy → không dọn timeline."""
+    bus = EventBus()
+    app = AgentLoopApp(on_inject=lambda _t: None, event_bus=bus)
+    async with app.run_test() as pilot:
+        await bus.publish(_state_changed(1, State.PLANNING))
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press(*"!tighten it")
+        await pilot.press("enter")
+        assert app.view_model.phase is State.PLANNING
+        assert len(app.view_model.timeline) == 1
+
+
+async def test_blank_goal_does_not_reset_view() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(on_goal=lambda _t: None, event_bus=bus)
+    async with app.run_test() as pilot:
+        await bus.publish(_state_changed(1, State.PLANNING))
+        app.goal_input.focus()
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.press("enter")
+        assert app.view_model.phase is State.PLANNING
+
+
+async def test_reset_view_does_not_resubscribe_bus() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        before = len(bus._subscribers)
+        app.reset_view()
+        assert len(bus._subscribers) == before
+
+
 # ── ownership / structure ──────────────────────────────────────────────────
 
 
