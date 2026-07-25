@@ -11,6 +11,7 @@ Phủ (approved test list):
 import ast
 import asyncio
 import inspect
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import pytest
 
 from agent_loop import container as container_module
 from agent_loop.container import Container, build, build_resume_service
+from agent_loop.core import policy_engine as policy_engine_module
 from agent_loop.core.agent_session import AgentSessionRegistry
 from agent_loop.core.artifact_manager import ArtifactManager
 from agent_loop.core.check_runner import ShellCheckRunner
@@ -34,9 +36,10 @@ from agent_loop.core.review_loop import ReviewLoop
 from agent_loop.core.session_service import SessionService
 from agent_loop.core.workflow_engine import WorkflowEngine
 from agent_loop.core.workspace import WorkspaceManager
-from agent_loop.domain.enums import AgentName, Capability, EventType, State
-from agent_loop.domain.errors import DomainError
+from agent_loop.domain.enums import AgentName, Capability, EventType, PolicyAction, State
+from agent_loop.domain.errors import DomainError, PolicyDenied
 from agent_loop.domain.events import Event, make_event
+from agent_loop.domain.models import CheckSpec, PolicyConfig
 from agent_loop.ports import AgentAdapter, EventStore, ProcessRunner, StateRepository
 from agent_loop.presentation.tui.app import AgentLoopApp
 from agent_loop.presentation.tui.view_model import ViewModelBuilder
@@ -52,6 +55,8 @@ workflow:
 """
 
 _SESSION_ID = "sid"
+
+_TEMPLATES = Path(__file__).parents[2] / "src" / "agent_loop" / "templates"
 
 
 def _project(tmp_path: Path) -> Path:
@@ -288,3 +293,126 @@ def test_container_has_no_async_or_background_work() -> None:
                 called.add(func.attr)
     for bad in ("gather", "create_task", "run", "sleep"):
         assert bad not in called, f"forbidden call present: {bad}"
+
+
+# ── policy.yaml loading (P10-007) ─────────────────────────────────────────
+
+
+def _write_policy(project_dir: Path, text: str) -> Path:
+    """Ghi thô `.agent-loop/policy.yaml` (cho phép YAML hỏng)."""
+    runtime = project_dir / ".agent-loop"
+    runtime.mkdir(parents=True, exist_ok=True)
+    path = runtime / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_missing_policy_file_uses_defaults(tmp_path: Path) -> None:
+    """Project chưa `init` → default, KHÔNG crash (giữ hành vi cũ)."""
+    container = build(AppConfig(), _project(tmp_path))
+    assert container.policy_config == PolicyConfig()
+
+
+def test_build_policy_engine_receives_loaded_config(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shell: false\n")
+    container = build(AppConfig(), project)
+    engine = container.build_policy_engine()
+    assert engine.check(PolicyAction.SHELL).allowed is False
+
+
+def test_build_policy_engine_uses_container_policy_config(tmp_path: Path) -> None:
+    """Engine phải dùng đúng `container.policy_config`, không dựng default mới."""
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_write_file: false\n")
+    container = build(AppConfig(), project)
+    assert container.policy_config.allow_write_file is False
+    engine = container.build_policy_engine()
+    assert engine.check(PolicyAction.WRITE_FILE).allowed is False
+
+
+def test_policy_flags_all_load_from_file(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_policy(
+        project,
+        "policy:\n"
+        "  allow_git_commit: true\n"
+        "  allow_git_push: true\n"
+        "  allow_delete: true\n"
+        "  allow_network: true\n"
+        "  allow_shell: false\n"
+        "  allow_write_file: false\n",
+    )
+    engine = build(AppConfig(), project).build_policy_engine()
+    assert engine.check(PolicyAction.GIT_COMMIT).allowed is True
+    assert engine.check(PolicyAction.GIT_PUSH).allowed is True
+    assert engine.check(PolicyAction.DELETE).allowed is True
+    assert engine.check(PolicyAction.NETWORK).allowed is True
+    assert engine.check(PolicyAction.SHELL).allowed is False
+    assert engine.check(PolicyAction.WRITE_FILE).allowed is False
+
+
+def test_shipped_template_matches_defaults(tmp_path: Path) -> None:
+    """Template đóng gói phải cho đúng giá trị như default (không đổi hành vi)."""
+    project = _project(tmp_path)
+    shutil.copy(_TEMPLATES / "policy.yaml", project / ".agent-loop" / "policy.yaml")
+    assert build(AppConfig(), project).policy_config == PolicyConfig()
+
+
+def test_malformed_policy_yaml_raises_domain_error(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shell: [unclosed\n")
+    with pytest.raises(DomainError, match="Invalid policy configuration:"):
+        build(AppConfig(), project)
+
+
+def test_invalid_policy_value_raises_domain_error(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shell: not-a-bool\n")
+    with pytest.raises(DomainError, match="Invalid policy configuration:"):
+        build(AppConfig(), project)
+
+
+def test_unknown_policy_field_raises_domain_error(tmp_path: Path) -> None:
+    """`PolicyConfig` bỏ qua key lạ → loader phải tự bắt để không im lặng."""
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shel: false\n")
+    with pytest.raises(DomainError, match="Invalid policy configuration:"):
+        build(AppConfig(), project)
+
+
+def test_check_runner_denied_when_shell_disabled(tmp_path: Path) -> None:
+    """ShellCheckRunner dùng engine của container → shell bị chặn."""
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shell: false\n")
+    container = build(AppConfig(), project)
+    runner = container.build_check_runner()
+    with pytest.raises(PolicyDenied):
+        asyncio.run(
+            runner.run_all(
+                [CheckSpec(name="lint", command=["true"], required=True)],
+                cwd=project,
+            )
+        )
+
+
+def test_orchestrator_receives_loaded_policy(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_policy(project, "policy:\n  allow_shell: false\n")
+    container = build(AppConfig(), project)
+    orchestrator = container.build_orchestrator(_SESSION_ID)
+    assert orchestrator._policy.check(PolicyAction.SHELL).allowed is False
+
+
+def test_policy_engine_module_reads_no_files() -> None:
+    """Engine freeze decision 2: KHÔNG import yaml/pathlib, KHÔNG đọc file."""
+    tree = ast.parse(inspect.getsource(policy_engine_module))
+    seen: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            seen.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            seen.add(node.module)
+    joined = " ".join(seen)
+    for bad in ("yaml", "pathlib", "config"):
+        assert bad not in joined, f"PolicyEngine must not import {bad}"

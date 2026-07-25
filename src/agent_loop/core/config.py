@@ -1,4 +1,4 @@
-"""AppConfig + ConfigLoader — cấu hình runtime (self-contained, KHÔNG import domain).
+"""AppConfig + ConfigLoader + PolicyLoader — cấu hình runtime.
 
 Khớp `config.yaml` (DESIGN Phụ lục A): `agents`, `checks`, `limits`, `context`,
 `workflow_file`, `policy_file`. Mọi trường có default an toàn nên `AppConfig()`
@@ -7,13 +7,20 @@ khởi tạo hợp lệ không cần tham số.
 P1-004: schema + default. P1-005: `ConfigLoader.load(...)` đọc YAML + merge lên
 default. Loader đọc trực tiếp qua `pathlib` (bootstrap) — WorkspaceManager (P3)
 sẽ là cổng FS về sau (xem Coding Order 🔧#3), chưa cần ở đây.
+
+P10-007: `PolicyLoader.load(...)` đọc `.agent-loop/<policy_file>` → `PolicyConfig`.
+Module này import `domain` (`PolicyConfig`/`DomainError`) — chiều hướng VÀO trong,
+hợp lệ theo §1.2. `PolicyEngine` vẫn KHÔNG biết YAML/file: nó chỉ nhận `PolicyConfig`.
 """
 
 from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore[import-untyped]  # AN-7: add types-PyYAML in dev-deps to drop this
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..domain.errors import DomainError
+from ..domain.models import PolicyConfig
 
 
 class _StrictModel(BaseModel):
@@ -119,3 +126,70 @@ class ConfigLoader:
             )
         merged = _deep_merge(AppConfig().model_dump(), raw)
         return AppConfig.model_validate(merged)
+
+
+class PolicyLoader:
+    """Đọc `.agent-loop/<policy_file>` → `PolicyConfig` (P10-007).
+
+    Tách khỏi `PolicyEngine` một cách CỐ Ý: engine freeze ở decision 2 ("engine chỉ
+    nhận `PolicyConfig`; KHÔNG đọc `policy.yaml`") nên việc đọc file thuộc lớp
+    config, không thuộc engine. Loader thuần I/O + validate, KHÔNG quyết định
+    allow/deny.
+
+    Frozen rulings (P10-007):
+    1. Đường dẫn = `project_dir / ".agent-loop" / config.policy_file`.
+    2. File không tồn tại (hoặc rỗng) → `PolicyConfig()` default, KHÔNG raise:
+       project chưa `init` vẫn chạy được như trước.
+    3. File TỒN TẠI mà hỏng → `DomainError` prefix "Invalid policy configuration:";
+       KHÔNG âm thầm rơi về default.
+    4. Khóa gốc `policy:` (đúng template đóng gói) được unwrap; file phẳng cũng
+       nhận. KHÔNG thêm alias/mapping tương thích nào khác.
+    5. Khóa lạ bị `PolicyConfig` bỏ qua (model freeze, không `extra="forbid"`) →
+       loader tự bắt khóa lạ để cấu hình sai KHÔNG im lặng (ruling 3).
+    """
+
+    subdir = ".agent-loop"
+    _root_key = "policy"
+    _error_prefix = "Invalid policy configuration:"
+
+    def load(self, project_dir: Path, config: AppConfig) -> PolicyConfig:
+        """Trả `PolicyConfig` đã validate; thiếu file → default, file hỏng → DomainError."""
+        path = project_dir / self.subdir / config.policy_file
+        if not path.is_file():
+            return PolicyConfig()
+        try:
+            raw: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise DomainError(f"{self._error_prefix} {path}: {exc}") from exc
+        if raw is None:
+            return PolicyConfig()
+        return self._validate(self._unwrap(raw, path), path)
+
+    def _unwrap(self, raw: object, path: Path) -> dict[str, object]:
+        """Bỏ khóa gốc `policy:` nếu có; kiểu không phải mapping → DomainError."""
+        if not isinstance(raw, dict):
+            raise DomainError(
+                f"{self._error_prefix} {path}: expected a YAML mapping, "
+                f"got {type(raw).__name__}"
+            )
+        if self._root_key not in raw:
+            return raw
+        inner = raw[self._root_key]
+        if not isinstance(inner, dict):
+            raise DomainError(
+                f"{self._error_prefix} {path}: '{self._root_key}' must be a mapping, "
+                f"got {type(inner).__name__}"
+            )
+        return inner
+
+    def _validate(self, data: dict[str, object], path: Path) -> PolicyConfig:
+        """Bắt khóa lạ trước, rồi validate qua Pydantic (giá trị sai → DomainError)."""
+        unknown = sorted(set(data) - set(PolicyConfig.model_fields))
+        if unknown:
+            raise DomainError(
+                f"{self._error_prefix} {path}: unknown field(s) {', '.join(unknown)}"
+            )
+        try:
+            return PolicyConfig.model_validate(data)
+        except ValidationError as exc:
+            raise DomainError(f"{self._error_prefix} {path}: {exc}") from exc

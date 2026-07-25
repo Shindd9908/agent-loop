@@ -21,7 +21,7 @@ from pathlib import Path
 from agent_loop.core.agent_session import AgentSessionRegistry
 from agent_loop.core.artifact_manager import ArtifactManager
 from agent_loop.core.check_runner import ShellCheckRunner
-from agent_loop.core.config import AppConfig
+from agent_loop.core.config import AppConfig, PolicyLoader
 from agent_loop.core.context_manager import ContextManager
 from agent_loop.core.decision_log import DecisionLog
 from agent_loop.core.event_bus import EventBus
@@ -61,6 +61,9 @@ class Container:
         self.process_runner: ProcessRunner = AsyncProcessRunner()
         self.event_store: EventStore = JsonlEventStore(self.workspace)
         self.state_repository: StateRepository = FileStateRepository(self.workspace)
+        # Policy đọc MỘT LẦN theo lifecycle của Container (P10-007): file hỏng phải
+        # fail ngay lúc dựng graph, không phải giữa phiên. KHÔNG cache riêng.
+        self.policy_config: PolicyConfig = PolicyLoader().load(project_dir, config)
 
     # ── shared builders (trả về instance dùng chung) ────────────────────────
     def build_event_bus(self) -> EventBus:
@@ -89,8 +92,13 @@ class Container:
         return WorkflowEngine()
 
     def build_policy_engine(self) -> PolicyEngine:
-        """PolicyEngine dùng `PolicyConfig()` default (§7C.2) — xem Blockers."""
-        return PolicyEngine(PolicyConfig())
+        """PolicyEngine nhận `PolicyConfig` đã nạp từ `.agent-loop/<policy_file>`.
+
+        Đọc file thuộc `PolicyLoader` (lớp config), KHÔNG thuộc engine — engine
+        freeze ở decision 2 "chỉ nhận `PolicyConfig`". Thiếu file → default;
+        file tồn tại mà hỏng → `DomainError` (P10-007).
+        """
+        return PolicyEngine(self.policy_config)
 
     def build_check_runner(self) -> ShellCheckRunner:
         return ShellCheckRunner(self.process_runner, self.build_policy_engine())
