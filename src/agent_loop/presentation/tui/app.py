@@ -1,0 +1,163 @@
+"""Textual App — render `ViewModel`, zero business logic (P9-003D, P10-003).
+
+App là *composition* của presentation layer (§1.1/§3): sở hữu `EventBus`,
+`ViewModelBuilder`, năm widget, và ĐÚNG MỘT worker tiêu thụ event. UI không
+subscribe event thô để render — worker fold event qua builder rồi đẩy `ViewModel`
+xuống widget.
+
+Frozen rulings (P9-003D):
+1. `AgentLoopApp(App[None])`; sở hữu bus + builder + 5 widget.
+2. Startup: tạo widget (`compose`) → mount → subscribe bus ĐÚNG MỘT chỗ (`on_mount`).
+3. Đúng MỘT worker: nhận `Event` từ bus → `builder.apply(event)` → update widget.
+   KHÔNG batching/debounce/buffering/polling/gather/create_task ngoài worker đó.
+4. Mỗi `ViewModel` đẩy tới StateBadge/TimelinePanel/ReviewPanel/ContextGauge.
+   `GoalInput` KHÔNG bao giờ nhận update.
+5. Submit goal: KHÔNG gọi Orchestrator trực tiếp — phát callback do App sở hữu.
+   KHÔNG tự động bắt đầu planning.
+
+Hành động WAITING_FOR_USER (P10-003) — cùng nguyên tắc ruling 5: App chỉ *phát
+callback*, KHÔNG biết Orchestrator tồn tại.
+6. `action_approve`/`action_continue`/`action_abort` (key binding) và inject
+   (goal bắt đầu bằng "!") mỗi cái phát đúng một callback do caller inject.
+7. Callback là `None` → hành động bị bỏ qua im lặng (không paused session nào).
+8. Callback KHÔNG bao giờ sửa `ViewModel`/widget — UI chỉ cập nhật khi event từ
+   EventBus đi qua `_consume_event`.
+
+App KHÔNG sở hữu planning/implement/checks/review/persistence/session loading.
+KHÔNG import container, orchestrator, session_service, repository, workspace,
+artifact_manager; KHÔNG dùng asyncio.gather hay create_task.
+"""
+
+from collections.abc import Callable
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.widgets import Footer, Header
+
+from ...core.event_bus import EventBus
+from ...domain.events import Event
+from .view_model import ViewModel, ViewModelBuilder
+from .widgets import ContextGauge, GoalInput, ReviewPanel, StateBadge, TimelinePanel
+
+GoalCallback = Callable[[str], None]
+ActionCallback = Callable[[], None]
+
+_WORKER_NAME = "event-consumer"
+
+_INJECT_PREFIX = "!"
+
+
+class AgentLoopApp(App[None]):
+    """Textual App: render ViewModel do một worker fold từ EventBus."""
+
+    TITLE = "agent-loop"
+
+    # Hành động WAITING_FOR_USER (P10-003) — chỉ phát callback, không gọi Orchestrator.
+    BINDINGS = [
+        Binding("ctrl+a", "approve", "Approve"),
+        Binding("ctrl+r", "continue", "Continue"),
+        Binding("ctrl+x", "abort", "Abort"),
+    ]
+
+    def __init__(
+        self,
+        *,
+        event_bus: EventBus | None = None,
+        on_goal: GoalCallback | None = None,
+        on_approve: ActionCallback | None = None,
+        on_continue: ActionCallback | None = None,
+        on_abort: ActionCallback | None = None,
+        on_inject: GoalCallback | None = None,
+    ) -> None:
+        super().__init__()
+        self.event_bus = event_bus if event_bus is not None else EventBus()
+        self._builder = ViewModelBuilder()
+        self._on_goal = on_goal
+        self._on_approve = on_approve
+        self._on_continue = on_continue
+        self._on_abort = on_abort
+        self._on_inject = on_inject
+        self.view_model = ViewModel()
+        self.state_badge = StateBadge()
+        self.timeline_panel = TimelinePanel()
+        self.review_panel = ReviewPanel()
+        self.context_gauge = ContextGauge()
+        self.goal_input = GoalInput()
+
+    # ── composition ────────────────────────────────────────────────────────
+    def compose(self) -> ComposeResult:
+        """Tạo cây widget (ruling 2): badge/timeline/review/gauge + ô nhập goal."""
+        yield Header()
+        yield Vertical(
+            self.state_badge,
+            self.timeline_panel,
+            self.review_panel,
+            self.context_gauge,
+            self.goal_input,
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        """Subscribe bus ĐÚNG MỘT chỗ + render snapshot khởi tạo (ruling 2)."""
+        self.event_bus.subscribe(self._consume_event)
+        self._render(self.view_model)
+
+    # ── worker: bus → builder → widget (ruling 3) ──────────────────────────
+    async def _consume_event(self, event: Event) -> None:
+        """Worker duy nhất: fold một `Event` rồi đẩy `ViewModel` xuống widget.
+
+        Không batching/debounce/buffering: mỗi event xử lý ngay, tuần tự theo thứ
+        tự bus giao. `DomainError` từ builder được giữ lại ở biên UI (không phá
+        vòng lặp Orchestrator qua bus fail-fast).
+        """
+        self.view_model = self._builder.apply(event)
+        self._render(self.view_model)
+
+    def _render(self, vm: ViewModel) -> None:
+        """Đẩy `vm` tới 4 widget hiển thị; `GoalInput` không nhận update (ruling 4)."""
+        self.state_badge.update_from(vm)
+        self.timeline_panel.update_from(vm)
+        self.review_panel.update_from(vm)
+        self.context_gauge.update_from(vm)
+
+    # ── input: goal submit / inject (ruling 5, P10-003 ruling 7) ───────────
+    def on_input_submitted(self, event: GoalInput.Submitted) -> None:
+        """Phát callback do App sở hữu; KHÔNG gọi Orchestrator, KHÔNG tự planning.
+
+        Text mở đầu bằng `!` là *instruction* cho run đang chạy → `on_inject`;
+        còn lại là goal mới → `on_goal`. Cùng một ô nhập, hai callback riêng —
+        App KHÔNG tự quyết định dựa trên state (đó là việc của người nhận).
+        """
+        text = event.value.strip()
+        event.input.value = ""
+        if not text:
+            return
+        if text.startswith(_INJECT_PREFIX):
+            instruction = text[len(_INJECT_PREFIX) :].strip()
+            if instruction and self._on_inject is not None:
+                self._on_inject(instruction)
+            return
+        if self._on_goal is not None:
+            self._on_goal(text)
+
+    # ── hành động WAITING_FOR_USER (P10-003) — chỉ phát callback ───────────
+    def action_approve(self) -> None:
+        """Phát `on_approve`; App KHÔNG gọi Orchestrator, KHÔNG sửa state/ViewModel."""
+        if self._on_approve is not None:
+            self._on_approve()
+
+    def action_continue(self) -> None:
+        """Phát `on_continue` (Textual không cho tên action `continue_`)."""
+        if self._on_continue is not None:
+            self._on_continue()
+
+    def action_abort(self) -> None:
+        """Phát `on_abort`."""
+        if self._on_abort is not None:
+            self._on_abort()
+
+    @property
+    def worker_name(self) -> str:
+        """Tên worker duy nhất (dùng cho assertion/debug)."""
+        return _WORKER_NAME

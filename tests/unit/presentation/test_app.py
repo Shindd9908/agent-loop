@@ -1,0 +1,344 @@
+"""Unit tests cho AgentLoopApp (P9-003D) — dùng Textual Pilot, không thêm dep.
+
+Phủ (frozen rulings): app construct; 5 widget mount; subscribe bus đúng một chỗ;
+một event publish → StateBadge cập nhật; timeline mọc theo event; trùng seq không
+nhân dòng; submit goal phát callback (không gọi Orchestrator); placeholder của
+ReviewPanel/ContextGauge sống sót; đúng một consumer (không worker phụ);
+không import bị cấm.
+"""
+
+import ast
+import inspect
+from datetime import UTC, datetime
+from pathlib import Path
+
+from agent_loop.core.event_bus import EventBus
+from agent_loop.domain.enums import AgentName, EventType, State
+from agent_loop.domain.events import Event
+from agent_loop.presentation.tui import app as app_module
+from agent_loop.presentation.tui.app import AgentLoopApp
+from agent_loop.presentation.tui.widgets import (
+    ContextGauge,
+    GoalInput,
+    ReviewPanel,
+    StateBadge,
+    TimelinePanel,
+    render_state,
+)
+
+_FORBIDDEN = (
+    "container",
+    "orchestrator",
+    "session_service",
+    "state_repo",
+    "state_repository",
+    "event_store",
+    "workspace",
+    "artifact_manager",
+    "context_manager",
+    "gather",
+    "create_task",
+)
+
+
+def _event(
+    seq: int,
+    *,
+    type: EventType = EventType.AGENT_OUTPUT,
+    agent: AgentName | None = None,
+    payload: dict[str, object] | None = None,
+    session_id: str = "s1",
+) -> Event:
+    return Event(
+        seq=seq,
+        session_id=session_id,
+        type=type,
+        timestamp=datetime(2026, 7, 22, 12, 0, tzinfo=UTC),
+        agent=agent,
+        payload=payload or {},
+    )
+
+
+def _state_changed(seq: int, dst: State) -> Event:
+    return _event(seq, type=EventType.STATE_CHANGED, payload={"dst": dst.value})
+
+
+# ── construction / mounting ────────────────────────────────────────────────
+
+
+def test_app_constructs() -> None:
+    app = AgentLoopApp()
+    assert isinstance(app, AgentLoopApp)
+
+
+def test_app_owns_event_bus_by_default() -> None:
+    app = AgentLoopApp()
+    assert isinstance(app.event_bus, EventBus)
+
+
+def test_app_accepts_injected_event_bus() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    assert app.event_bus is bus
+
+
+def test_app_starts_with_neutral_view_model() -> None:
+    app = AgentLoopApp()
+    assert app.view_model.phase is State.IDLE
+    assert app.view_model.timeline == []
+
+
+async def test_all_widgets_mounted() -> None:
+    app = AgentLoopApp()
+    async with app.run_test():
+        assert len(app.query(StateBadge)) == 1
+        assert len(app.query(TimelinePanel)) == 1
+        assert len(app.query(ReviewPanel)) == 1
+        assert len(app.query(ContextGauge)) == 1
+        assert len(app.query(GoalInput)) == 1
+
+
+async def test_mounted_widgets_are_the_owned_instances() -> None:
+    app = AgentLoopApp()
+    async with app.run_test():
+        assert app.query_one(StateBadge) is app.state_badge
+        assert app.query_one(TimelinePanel) is app.timeline_panel
+        assert app.query_one(ReviewPanel) is app.review_panel
+        assert app.query_one(ContextGauge) is app.context_gauge
+        assert app.query_one(GoalInput) is app.goal_input
+
+
+# ── EventBus subscription ──────────────────────────────────────────────────
+
+
+async def test_subscription_registered_on_mount() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    assert bus._subscribers == []
+    async with app.run_test():
+        assert len(bus._subscribers) == 1
+
+
+async def test_exactly_one_consumer_no_extra_workers() -> None:
+    """Đúng một consumer: một subscriber, và app KHÔNG spawn worker phụ."""
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        assert len(bus._subscribers) == 1
+        assert len(app.workers) == 0
+
+
+async def test_subscription_not_duplicated_across_renders() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_state_changed(1, State.PLANNING))
+        await bus.publish(_state_changed(2, State.IMPLEMENTING))
+        assert len(bus._subscribers) == 1
+
+
+# ── event → ViewModel → widget ─────────────────────────────────────────────
+
+
+async def test_published_event_updates_state_badge() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_state_changed(1, State.PLANNING))
+        assert app.view_model.phase is State.PLANNING
+        assert render_state(app.view_model) == "Phase: planning"
+
+
+async def test_published_event_sets_running_agent() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1, agent=AgentName.CODEX))
+        assert app.view_model.running_agent is AgentName.CODEX
+        assert "codex" in render_state(app.view_model)
+
+
+async def test_timeline_grows_after_events() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1))
+        assert len(app.view_model.timeline) == 1
+        await bus.publish(_event(2))
+        await bus.publish(_event(3))
+        assert len(app.view_model.timeline) == 3
+        assert app.timeline_panel.row_count == 3
+
+
+async def test_timeline_rows_follow_event_order() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        for seq in (5, 6, 7):
+            await bus.publish(_event(seq))
+        assert [n.seq for n in app.view_model.timeline] == [5, 6, 7]
+
+
+async def test_duplicate_seq_does_not_duplicate_rows() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1))
+        await bus.publish(_event(1))
+        await bus.publish(_event(1))
+        assert len(app.view_model.timeline) == 1
+        assert app.timeline_panel.row_count == 1
+
+
+async def test_state_sequence_folds_to_final_phase() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_state_changed(1, State.PLANNING))
+        await bus.publish(_state_changed(2, State.IMPLEMENTING))
+        await bus.publish(_state_changed(3, State.CHECKING))
+        await bus.publish(_state_changed(4, State.REVIEWING))
+        await bus.publish(_state_changed(5, State.DONE))
+        assert app.view_model.phase is State.DONE
+        assert app.view_model.running_agent is None
+
+
+async def test_timeline_panel_columns() -> None:
+    app = AgentLoopApp()
+    async with app.run_test():
+        labels = [str(c.label) for c in app.timeline_panel.columns.values()]
+        assert labels == ["seq", "phase", "agent", "started_at"]
+
+
+# ── placeholders survive (no data source — B3/D1) ──────────────────────────
+
+
+async def test_review_panel_placeholder_survives() -> None:
+    from agent_loop.presentation.tui.widgets import render_review
+
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1, type=EventType.REVIEW_PRODUCED, agent=AgentName.CODEX))
+        assert app.view_model.review_issues == []
+        assert render_review(app.view_model) == "No review issues"
+
+
+async def test_context_gauge_placeholder_survives() -> None:
+    from agent_loop.presentation.tui.widgets import render_context
+
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1, type=EventType.CHECKPOINT))
+        assert app.view_model.context is None
+        assert render_context(app.view_model) == "Context: n/a"
+
+
+# ── goal submission ────────────────────────────────────────────────────────
+
+
+async def test_goal_submit_emits_callback() -> None:
+    seen: list[str] = []
+    app = AgentLoopApp(on_goal=seen.append)
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.press(*"build a thing")
+        await pilot.press("enter")
+        assert seen == ["build a thing"]
+
+
+async def test_goal_submit_clears_input() -> None:
+    app = AgentLoopApp(on_goal=lambda _t: None)
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.press(*"goal")
+        await pilot.press("enter")
+        assert app.goal_input.value == ""
+
+
+async def test_blank_goal_does_not_emit_callback() -> None:
+    seen: list[str] = []
+    app = AgentLoopApp(on_goal=seen.append)
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.press("space")
+        await pilot.press("enter")
+        assert seen == []
+
+
+async def test_goal_submit_without_callback_is_noop() -> None:
+    app = AgentLoopApp()
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.press(*"goal")
+        await pilot.press("enter")  # no callback registered → no error
+        assert app.goal_input.value == ""
+
+
+async def test_goal_submit_does_not_change_phase() -> None:
+    """Submit goal KHÔNG tự bắt đầu planning (ruling 5)."""
+    app = AgentLoopApp(on_goal=lambda _t: None)
+    async with app.run_test() as pilot:
+        app.goal_input.focus()
+        await pilot.press(*"goal")
+        await pilot.press("enter")
+        assert app.view_model.phase is State.IDLE
+        assert app.view_model.timeline == []
+
+
+# ── ownership / structure ──────────────────────────────────────────────────
+
+
+def _imported_modules() -> set[str]:
+    """Tên module được import trong app.py (theo AST, không quét văn bản)."""
+    tree = ast.parse(inspect.getsource(app_module))
+    seen: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            seen.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            seen.add(node.module)
+    return seen
+
+
+def test_no_forbidden_imports() -> None:
+    # So sánh theo *segment* module, tránh khớp nhầm (vd textual.containers).
+    segments = {seg for module in _imported_modules() for seg in module.split(".")}
+    for bad in _FORBIDDEN:
+        assert bad not in segments, f"forbidden import present: {bad}"
+
+
+def test_only_allowed_modules_imported() -> None:
+    # `ast` bỏ dấu chấm dẫn đầu của relative import → so sánh tên đã strip.
+    assert _imported_modules() == {
+        "collections.abc",
+        "textual.app",
+        "textual.binding",
+        "textual.containers",
+        "textual.widgets",
+        "core.event_bus",
+        "domain.events",
+        "view_model",
+        "widgets",
+    }
+
+
+def test_no_gather_or_create_task_calls() -> None:
+    # AST: không có call tới asyncio.gather / create_task / sleep ở bất kỳ đâu.
+    tree = ast.parse(inspect.getsource(app_module))
+    called: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                called.add(func.attr)
+            elif isinstance(func, ast.Name):
+                called.add(func.id)
+    for bad in ("gather", "create_task", "sleep", "set_interval", "run_worker"):
+        assert bad not in called, f"forbidden call present: {bad}"
+
+
+def test_app_does_not_touch_filesystem(tmp_path: Path) -> None:
+    AgentLoopApp()
+    assert list(tmp_path.iterdir()) == []
