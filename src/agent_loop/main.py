@@ -225,9 +225,8 @@ def build_app(container: Container) -> AgentLoopApp:
     keyword công khai `build_app(on_goal=...)` — KHÔNG chạm nội bộ `app.py`.
     """
     runner = build_runner(container)
-    app = AgentLoopApp(
-        event_bus=container.build_event_bus(),
-        on_goal=runner.submit,
+    app = container.build_app(
+        runner.submit,
         on_approve=runner.approve,
         on_continue=runner.continue_,
         on_abort=runner.abort,

@@ -42,7 +42,7 @@ from agent_loop.infra.async_runner import AsyncProcessRunner
 from agent_loop.infra.persistence.file_state_repo import FileStateRepository
 from agent_loop.infra.persistence.jsonl_event_store import JsonlEventStore
 from agent_loop.ports import AgentAdapter, EventStore, ProcessRunner, StateRepository
-from agent_loop.presentation.tui.app import AgentLoopApp, GoalCallback
+from agent_loop.presentation.tui.app import ActionCallback, AgentLoopApp, GoalCallback
 from agent_loop.presentation.tui.view_model import ViewModelBuilder
 
 _RUNTIME_DIR = ".agent-loop"
@@ -199,9 +199,28 @@ class Container:
         )
 
     # ── presentation ───────────────────────────────────────────────────────
-    def build_app(self, on_goal: GoalCallback | None = None) -> AgentLoopApp:
-        """TUI đọc chung `event_bus` với Orchestrator; `on_goal` do caller sở hữu."""
-        return AgentLoopApp(event_bus=self.event_bus, on_goal=on_goal)
+    def build_app(
+        self,
+        on_goal: GoalCallback | None = None,
+        *,
+        on_approve: ActionCallback | None = None,
+        on_continue: ActionCallback | None = None,
+        on_abort: ActionCallback | None = None,
+        on_inject: GoalCallback | None = None,
+    ) -> AgentLoopApp:
+        """TUI đọc chung `event_bus` với Orchestrator; callback do caller sở hữu.
+
+        Container là composition root DUY NHẤT dựng `AgentLoopApp` (P10-004): mọi
+        callback WAITING_FOR_USER đi qua đây, `main` không tự `AgentLoopApp(...)`.
+        """
+        return AgentLoopApp(
+            event_bus=self.event_bus,
+            on_goal=on_goal,
+            on_approve=on_approve,
+            on_continue=on_continue,
+            on_abort=on_abort,
+            on_inject=on_inject,
+        )
 
 
 def build(config: AppConfig, project_dir: Path) -> Container:
