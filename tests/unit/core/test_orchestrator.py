@@ -408,3 +408,238 @@ async def test_require_boundary_rejects_wrong_reviewer(tmp_path: Path) -> None:
     session = await orch.run(_session(tmp_path))
     # require() raised inside review → fatal → FAILED (REVIEWING→FAILED legal).
     assert session.state is State.FAILED
+
+
+# ── user actions ở WAITING_FOR_USER (P9-003B) ──────────────────────────────
+
+
+def _waiting(tmp_path: Path) -> Session:
+    """Session đang chờ user (WAITING_FOR_USER) — điểm vào của approve/continue_/abort."""
+    session = _session(tmp_path)
+    session.state = State.WAITING_FOR_USER
+    return session
+
+
+def _idle_orch(tmp_path: Path) -> Orchestrator:
+    """Orchestrator với adapter rỗng: mọi invoke sẽ lỗi ⇒ chứng minh không gọi agent."""
+    return _build(
+        tmp_path,
+        planner=_codex([]),
+        implementer=_claude([]),
+        reviewer=_codex([]),
+    )
+
+
+_NON_WAITING = (
+    State.IDLE,
+    State.PLANNING,
+    State.IMPLEMENTING,
+    State.CHECKING,
+    State.REVIEWING,
+    State.DONE,
+    State.FAILED,
+)
+
+
+@pytest.mark.parametrize("state", _NON_WAITING)
+async def test_approve_rejects_non_waiting_state(tmp_path: Path, state: State) -> None:
+    session = _session(tmp_path)
+    session.state = state
+    with pytest.raises(DomainError, match="approve requires state waiting_for_user"):
+        await _idle_orch(tmp_path).approve(session)
+
+
+@pytest.mark.parametrize("state", _NON_WAITING)
+async def test_continue_rejects_non_waiting_state(tmp_path: Path, state: State) -> None:
+    session = _session(tmp_path)
+    session.state = state
+    with pytest.raises(DomainError, match="continue_ requires state waiting_for_user"):
+        await _idle_orch(tmp_path).continue_(session)
+
+
+@pytest.mark.parametrize("state", _NON_WAITING)
+async def test_abort_rejects_non_waiting_state(tmp_path: Path, state: State) -> None:
+    session = _session(tmp_path)
+    session.state = state
+    with pytest.raises(DomainError, match="abort requires state waiting_for_user"):
+        await _idle_orch(tmp_path).abort(session)
+
+
+async def test_reject_message_names_actual_state(tmp_path: Path) -> None:
+    session = _session(tmp_path)
+    session.state = State.DONE
+    with pytest.raises(DomainError, match="got done"):
+        await _idle_orch(tmp_path).approve(session)
+
+
+async def test_reject_does_not_emit_or_save(tmp_path: Path) -> None:
+    session = _session(tmp_path)  # IDLE
+    with pytest.raises(DomainError):
+        await _idle_orch(tmp_path).abort(session)
+    assert await _events(tmp_path) == []
+    assert session.state is State.IDLE
+
+
+async def test_approve_transitions_to_implementing(tmp_path: Path) -> None:
+    session = await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    assert session.state is State.IMPLEMENTING
+
+
+async def test_continue_transitions_to_implementing(tmp_path: Path) -> None:
+    session = await _idle_orch(tmp_path).continue_(_waiting(tmp_path))
+    assert session.state is State.IMPLEMENTING
+
+
+async def test_abort_transitions_to_failed(tmp_path: Path) -> None:
+    session = await _idle_orch(tmp_path).abort(_waiting(tmp_path))
+    assert session.state is State.FAILED
+
+
+async def test_approve_emits_user_responded_then_state_changed(tmp_path: Path) -> None:
+    await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert types == [EventType.USER_RESPONDED, EventType.STATE_CHANGED]
+
+
+async def test_continue_emits_user_responded_then_state_changed(tmp_path: Path) -> None:
+    await _idle_orch(tmp_path).continue_(_waiting(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert types == [EventType.USER_RESPONDED, EventType.STATE_CHANGED]
+
+
+async def test_abort_emits_user_responded_error_then_state_changed(tmp_path: Path) -> None:
+    # §6 hành động của user_abort là "emit ERROR(aborted)".
+    await _idle_orch(tmp_path).abort(_waiting(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert types == [
+        EventType.USER_RESPONDED,
+        EventType.ERROR,
+        EventType.STATE_CHANGED,
+    ]
+
+
+async def test_state_changed_payload_documents_src_dst(tmp_path: Path) -> None:
+    await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    changed = [e for e in await _events(tmp_path) if e.type is EventType.STATE_CHANGED]
+    assert changed[0].payload == {
+        "src": State.WAITING_FOR_USER.value,
+        "dst": State.IMPLEMENTING.value,
+    }
+
+
+async def test_abort_state_changed_payload(tmp_path: Path) -> None:
+    await _idle_orch(tmp_path).abort(_waiting(tmp_path))
+    changed = [e for e in await _events(tmp_path) if e.type is EventType.STATE_CHANGED]
+    assert changed[0].payload == {
+        "src": State.WAITING_FOR_USER.value,
+        "dst": State.FAILED.value,
+    }
+
+
+async def test_user_responded_payload_is_empty(tmp_path: Path) -> None:
+    # USER_RESPONDED chưa có payload contract → payload={} (Phase-7 ruling 1).
+    await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    responded = [e for e in await _events(tmp_path) if e.type is EventType.USER_RESPONDED]
+    assert responded[0].payload == {}
+
+
+async def test_user_responded_has_no_agent(tmp_path: Path) -> None:
+    await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    responded = [e for e in await _events(tmp_path) if e.type is EventType.USER_RESPONDED]
+    assert responded[0].agent is None
+
+
+async def test_events_persisted_before_session_saved(tmp_path: Path) -> None:
+    """Snapshot trên đĩa mang state MỚI ⇒ save xảy ra sau append/publish."""
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    await _idle_orch(tmp_path).approve(_waiting(tmp_path))
+    saved = await FileStateRepository(ws).load("sess1")
+    assert saved is not None
+    assert saved.state is State.IMPLEMENTING
+    # Event log đã có STATE_CHANGED tương ứng.
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.STATE_CHANGED in types
+
+
+async def test_abort_saves_failed_snapshot(tmp_path: Path) -> None:
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    await _idle_orch(tmp_path).abort(_waiting(tmp_path))
+    saved = await FileStateRepository(ws).load("sess1")
+    assert saved is not None
+    assert saved.state is State.FAILED
+
+
+async def test_user_action_publishes_to_event_bus(tmp_path: Path) -> None:
+    received: list[Event] = []
+
+    async def sub(event: Event) -> None:
+        received.append(event)
+
+    orch = _idle_orch(tmp_path)
+    orch._event_bus.subscribe(sub)
+    await orch.approve(_waiting(tmp_path))
+    assert [e.type for e in received] == [
+        EventType.USER_RESPONDED,
+        EventType.STATE_CHANGED,
+    ]
+
+
+async def test_seq_continues_from_existing_log(tmp_path: Path) -> None:
+    orch = _idle_orch(tmp_path)
+    session = _waiting(tmp_path)
+    await orch.approve(session)
+    session.state = State.WAITING_FOR_USER  # quay lại chờ user
+    await orch.continue_(session)
+    seqs = [e.seq for e in await _events(tmp_path)]
+    assert seqs == [1, 2, 3, 4]
+
+
+async def test_user_actions_do_not_invoke_agents(tmp_path: Path) -> None:
+    """Adapter rỗng: nếu có invoke thì FakeAdapter sẽ lỗi ⇒ pass nghĩa là không gọi."""
+    orch = _idle_orch(tmp_path)
+    await orch.approve(_waiting(tmp_path))
+    await orch.continue_(_waiting(tmp_path))
+    await orch.abort(_waiting(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.PLAN_PRODUCED not in types
+    assert EventType.IMPLEMENTATION_DONE not in types
+    assert EventType.REVIEW_PRODUCED not in types
+
+
+async def test_user_actions_do_not_run_checks(tmp_path: Path) -> None:
+    orch = _idle_orch(tmp_path)
+    await orch.approve(_waiting(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.CHECKS_RAN not in types
+
+
+async def test_user_actions_do_not_touch_plan_or_reviews(tmp_path: Path) -> None:
+    session = _waiting(tmp_path)
+    await _idle_orch(tmp_path).approve(session)
+    assert session.plan is None
+    assert session.reviews == []
+    assert session.last_checks == []
+
+
+async def test_user_actions_do_not_advance_workflow_cursor(tmp_path: Path) -> None:
+    session = _waiting(tmp_path)
+    before = session.workflow_state.cursor
+    await _idle_orch(tmp_path).approve(session)
+    assert session.workflow_state.cursor == before
+
+
+async def test_user_actions_do_not_consume_instructions(tmp_path: Path) -> None:
+    orch = _idle_orch(tmp_path)
+    session = _waiting(tmp_path)
+    await orch.enqueue_instruction(session, "hãy thêm test")
+    await orch.approve(session)
+    assert len(session.pending_instructions) == 1
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.INSTRUCTION_MERGED not in types
+
+
+async def test_abort_is_terminal_second_abort_rejected(tmp_path: Path) -> None:
+    orch = _idle_orch(tmp_path)
+    session = await orch.abort(_waiting(tmp_path))
+    with pytest.raises(DomainError, match="got failed"):
+        await orch.abort(session)

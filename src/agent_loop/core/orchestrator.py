@@ -146,6 +146,49 @@ class Orchestrator:
         await self._save(session)
         return instruction
 
+    async def approve(self, session: Session) -> Session:
+        """User approve ở WAITING_FOR_USER → IMPLEMENTING (§6 trigger `user_continue`).
+
+        Bảng §6 chỉ định đúng một đích non-FAILED cho WAITING_FOR_USER, với guard
+        "user approve/continue" — approve và `continue_` cùng dùng trigger đó.
+        """
+        return await self._resume_from_user(session, "approve")
+
+    async def continue_(self, session: Session) -> Session:
+        """User continue ở WAITING_FOR_USER → IMPLEMENTING (§6 trigger `user_continue`)."""
+        return await self._resume_from_user(session, "continue_")
+
+    async def abort(self, session: Session) -> Session:
+        """User abort ở WAITING_FOR_USER → FAILED (§6 trigger `user_abort`).
+
+        Hành động frozen của §6 là "emit ERROR(aborted)": emit USER_RESPONDED rồi
+        ERROR trước khi transition (persist-before-act).
+        """
+        self._require_waiting(session, "abort")
+        self._next_seq = await self._event_store.last_seq(session.id) + 1
+        await self._emit(session, EventType.USER_RESPONDED)
+        await self._emit(session, EventType.ERROR)
+        await self._transition(session, State.FAILED)
+        return session
+
+    # ── user-action helpers ─────────────────────────────────────────────────
+    async def _resume_from_user(self, session: Session, action: str) -> Session:
+        """Emit USER_RESPONDED rồi transition WAITING_FOR_USER → IMPLEMENTING."""
+        self._require_waiting(session, action)
+        self._next_seq = await self._event_store.last_seq(session.id) + 1
+        await self._emit(session, EventType.USER_RESPONDED)
+        await self._transition(session, State.IMPLEMENTING)
+        return session
+
+    @staticmethod
+    def _require_waiting(session: Session, action: str) -> None:
+        """Raise DomainError (message deterministic) nếu không ở WAITING_FOR_USER."""
+        if session.state is not State.WAITING_FOR_USER:
+            raise DomainError(
+                f"{action} requires state {State.WAITING_FOR_USER.value}, "
+                f"got {session.state.value}"
+            )
+
     # ── phase handlers ─────────────────────────────────────────────────────
     async def _do_planning(self, session: Session) -> None:
         self._policy.guard(PolicyAction.AGENT_INVOKE)
