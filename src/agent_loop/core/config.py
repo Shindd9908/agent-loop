@@ -49,7 +49,7 @@ class AgentsConfig(_StrictModel):
 
     codex: AgentConfig = Field(
         default_factory=lambda: AgentConfig(
-            command=["codex", "--json"],
+            command=["codex", "exec", "--json", "--skip-git-repo-check"],
             capabilities=["plan", "split", "review"],
         )
     )

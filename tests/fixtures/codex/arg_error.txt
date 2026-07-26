@@ -1,0 +1,8 @@
+error: unexpected argument '--nonexistent-flag' found
+
+  tip: to pass '--nonexistent-flag' as a value, use '-- --nonexistent-flag'
+
+Usage: codex exec [OPTIONS] [PROMPT]
+       codex exec [OPTIONS] <COMMAND> [ARGS]
+
+For more information, try '--help'.

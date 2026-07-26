@@ -1,6 +1,6 @@
 agents:
   codex:
-    command: ["codex", "--json"]
+    command: ["codex", "exec", "--json", "--skip-git-repo-check"]
     capabilities: ["plan", "split", "review"]
   claude:
     command: ["claude", "--print", "--output-format", "stream-json"]

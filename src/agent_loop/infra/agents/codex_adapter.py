@@ -1,13 +1,22 @@
-"""CodexAdapter — BaseCliAdapter cho Codex (P4-003, {plan,split,review}).
+"""CodexAdapter — BaseCliAdapter cho Codex (P4-003 khung, P10-008B2 transport thật).
 
-Skeleton (coding-order step 19 "khung"): chỉ **transport-level parsing** — mỗi
-dòng stdout coi là MỘT JSON object hoàn chỉnh → `AgentChunk`. KHÔNG parse thành
-`Plan`/`Review`/`Task` (domain model) — Phase 10 sở hữu parse output thật + fixtures.
+P10-008B2: thay parser "mỗi dòng = 1 result" (khung P4-003, chưa từng khớp CLI
+thật) bằng **state machine JSONL** đúng theo output đã capture ở P10-008A:
 
-Quyết định (Q1–Q8): stdin=request.prompt là transport *tạm* (chưa freeze, §12.5
-CLI thật chưa chốt); command mặc định `("codex","--json")`; caps cố định
-{PLAN,SPLIT,REVIEW}; JSON hỏng → 1 `AgentChunk(kind="error")` (không raise, không
-dừng); `result` = dict JSON thô (không validate/normalize); bỏ qua `context_refs`.
+- 1 dòng stdout = 1 JSON object; discriminator là key `type` ở top level.
+- KHÔNG có record delta: text về nguyên khối trong `item.completed`.
+- Kết quả cuối = `item.text` của `agent_message` **cuối cùng** trước record kết
+  thúc turn; text đó lại là một JSON string → phải `json.loads` tầng hai.
+- Một turn có thể phát NHIỀU `agent_message` (thực đo: 3). Chỉ cái cuối là
+  `result`; các cái trước hạ xuống `status` để giữ hợp đồng "đúng 1 result" của
+  `collect_plan_result`/`collect_review_result`.
+
+Command mặc định `("codex","exec","--json","--skip-git-repo-check")`: `exec` +
+`--json` là BẮT BUỘC (top-level `--json` bị CLI từ chối, JSONL chỉ có ở `exec`);
+`--skip-git-repo-check` để chạy được trong project dir không phải git repo.
+
+Caps cố định {PLAN,SPLIT,REVIEW}; `result` = dict JSON thô (KHÔNG validate thành
+`Plan`/`Review` — parser domain sở hữu việc đó); bỏ qua `context_refs`.
 """
 
 import json
@@ -21,15 +30,27 @@ _CODEX_CAPABILITIES = frozenset(
     {Capability.PLAN, Capability.SPLIT, Capability.REVIEW}
 )
 
+_DEFAULT_COMMAND = ("codex", "exec", "--json", "--skip-git-repo-check")
+_SCHEMA_FLAG = "--output-schema"
+
+# Record kết thúc turn (terminal) và các sub-type của `item`.
+_TURN_COMPLETED = "turn.completed"
+_TURN_FAILED = "turn.failed"
+_ITEM_COMPLETED = "item.completed"
+_TOP_LEVEL_ERROR = "error"
+_ITEM_AGENT_MESSAGE = "agent_message"
+_ITEM_ERROR = "error"
+
 
 class CodexAdapter(BaseCliAdapter):
-    """Adapter Codex: build lệnh CLI + map JSON stdout → chunk (không parse domain)."""
+    """Adapter Codex: build lệnh CLI + state machine JSONL → chunk (không parse domain)."""
 
     def __init__(
         self,
         runner: ProcessRunner,
         *,
-        command: Sequence[str] = ("codex", "--json"),
+        command: Sequence[str] = _DEFAULT_COMMAND,
+        output_schema: str | None = None,
         timeout_s: float | None = None,
     ) -> None:
         super().__init__(
@@ -39,25 +60,117 @@ class CodexAdapter(BaseCliAdapter):
             base_command=list(command),
             timeout_s=timeout_s,
         )
+        self.output_schema = output_schema
+        # State của MỘT lần invoke; reset trong build_invocation (xem _reset).
+        self._pending: str | None = None
 
+    # ── build lệnh ────────────────────────────────────────────────────
     def build_invocation(self, request: AgentRequest) -> CliInvocation:
-        """Prompt đưa qua stdin (transport TẠM — chưa freeze, §12.5). Bỏ qua context_refs."""
-        return CliInvocation(cmd=list(self.base_command), stdin=request.prompt)
+        """Prompt qua stdin (KHÔNG vào argv). Reset state trước mỗi invoke.
 
-    def handle_stdout(self, event: ProcessEvent) -> Iterable[AgentChunk]:
-        """Mỗi dòng stdout = 1 JSON object → `result` chunk; JSON hỏng → 1 `error` chunk.
-
-        Không buffer, không parser tăng dần, không dựng domain model (Phase 10).
+        `--output-schema` chỉ thêm khi được cấp tường minh; adapter không tự
+        đoán schema theo capability (chưa thuộc task này).
         """
+        self._reset()
+        cmd = list(self.base_command)
+        if self.output_schema is not None:
+            cmd += [_SCHEMA_FLAG, self.output_schema]
+        return CliInvocation(cmd=cmd, stdin=request.prompt)
+
+    def _reset(self) -> None:
+        """Xoá buffer để dữ liệu của invoke trước không rò sang invoke sau."""
+        self._pending = None
+
+    # ── state machine JSONL ───────────────────────────────────────────
+    def handle_stdout(self, event: ProcessEvent) -> Iterable[AgentChunk]:
+        """1 dòng JSONL → 0..n chunk. Không raise: mọi lỗi thành `error` chunk."""
+        line = event.line or ""
         try:
-            parsed = json.loads(event.line or "")
+            record = json.loads(line)
         except json.JSONDecodeError:
-            return [AgentChunk(kind="error", text=f"invalid JSON: {event.line!r}")]
-        if not isinstance(parsed, dict):
+            return [AgentChunk(kind="error", text=f"invalid JSON: {line!r}")]
+        if not isinstance(record, dict):
             return [
                 AgentChunk(
                     kind="error",
-                    text=f"expected JSON object, got {type(parsed).__name__}",
+                    text=f"expected JSON object, got {type(record).__name__}",
                 )
             ]
-        return [AgentChunk(kind="result", result=parsed)]
+        return self._route(record)
+
+    def _route(self, record: dict[str, object]) -> list[AgentChunk]:
+        kind = record.get("type")
+        if kind == _TURN_COMPLETED:
+            return self._flush()
+        if kind == _TURN_FAILED:
+            self._pending = None  # bỏ candidate: turn thất bại, không có result
+            return [AgentChunk(kind="error", text=self._nested_message(record))]
+        if kind == _TOP_LEVEL_ERROR:
+            return [AgentChunk(kind="error", text=_text_of(record.get("message")))]
+        if kind == _ITEM_COMPLETED:
+            return self._item_completed(record)
+        # thread.started / turn.started / item.started / item.updated / type lạ
+        return [AgentChunk(kind="status", text=_summarize(record))]
+
+    def _item_completed(self, record: dict[str, object]) -> list[AgentChunk]:
+        item = record.get("item")
+        if not isinstance(item, dict):
+            return [AgentChunk(kind="status", text=_summarize(record))]
+        item_type = item.get("type")
+        if item_type == _ITEM_ERROR:
+            return [AgentChunk(kind="error", text=_text_of(item.get("message")))]
+        if item_type == _ITEM_AGENT_MESSAGE:
+            return self._buffer(_text_of(item.get("text")))
+        # command_execution / todo_list / sub-type lạ
+        return [AgentChunk(kind="status", text=_summarize(record))]
+
+    def _buffer(self, text: str) -> list[AgentChunk]:
+        """Giữ agent_message mới nhất; cái cũ hạ xuống `status` (chỉ 1 result/turn)."""
+        previous = self._pending
+        self._pending = text
+        if previous is None:
+            return []
+        return [AgentChunk(kind="status", text=previous)]
+
+    def _flush(self) -> list[AgentChunk]:
+        """turn.completed: parse tầng hai candidate cuối → đúng 1 `result`."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return [
+                AgentChunk(kind="error", text="turn completed without agent message")
+            ]
+        try:
+            payload = json.loads(pending)
+        except json.JSONDecodeError:
+            return [
+                AgentChunk(kind="error", text=f"invalid result JSON: {pending!r}")
+            ]
+        if not isinstance(payload, dict):
+            return [
+                AgentChunk(
+                    kind="error",
+                    text=f"expected result object, got {type(payload).__name__}",
+                )
+            ]
+        return [AgentChunk(kind="result", result=payload)]
+
+    def _nested_message(self, record: dict[str, object]) -> str:
+        """`turn.failed` mang lý do ở `error.message` (không phải `message`)."""
+        error = record.get("error")
+        if isinstance(error, dict):
+            return _text_of(error.get("message"))
+        return _text_of(error)
+
+
+def _text_of(value: object) -> str:
+    """Chỉ nhận str; kiểu khác → chuỗi hoá để không mất thông tin lỗi."""
+    return value if isinstance(value, str) else str(value)
+
+
+def _summarize(record: dict[str, object]) -> str:
+    """Nhãn status ngắn: `type` (+ sub-type của item) — không dump cả record."""
+    kind = _text_of(record.get("type"))
+    item = record.get("item")
+    if isinstance(item, dict):
+        return f"{kind}: {_text_of(item.get('type'))}"
+    return kind

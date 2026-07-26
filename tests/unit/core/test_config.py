@@ -231,3 +231,46 @@ def test_policy_engine_does_not_read_files() -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "open" not in called
+
+
+# ── Codex command contract (P10-008B2) ────────────────────────────────────
+
+_SHIPPED_CONFIG = (
+    Path(__file__).parents[3] / "src" / "agent_loop" / "templates" / "config.yaml"
+)
+
+_CODEX_COMMAND = ["codex", "exec", "--json", "--skip-git-repo-check"]
+
+
+def test_codex_default_command_is_the_frozen_contract() -> None:
+    """`exec` + `--json` bắt buộc; top-level `--json` bị CLI thật từ chối (P10-008A)."""
+    assert AppConfig().agents.codex.command == _CODEX_COMMAND
+
+
+def test_shipped_config_template_codex_command_matches_default() -> None:
+    """Template đóng gói và default trong code KHÔNG được lệch nhau."""
+    shipped = yaml.safe_load(_SHIPPED_CONFIG.read_text(encoding="utf-8"))
+    assert shipped["agents"]["codex"]["command"] == _CODEX_COMMAND
+
+
+def test_shipped_config_template_round_trips_to_defaults(tmp_path: Path) -> None:
+    _write_config(tmp_path, yaml.safe_load(_SHIPPED_CONFIG.read_text(encoding="utf-8")))
+    assert ConfigLoader().load(tmp_path) == AppConfig()
+
+
+def test_codex_command_stays_one_flat_sequence(tmp_path: Path) -> None:
+    """Không đổi shape field: vẫn là 1 list[str] phẳng, ghi đè được từ YAML."""
+    _write_config(
+        tmp_path,
+        {
+            "agents": {
+                "codex": {
+                    "command": ["codex", "exec", "--json"],
+                    "capabilities": ["plan", "split", "review"],
+                }
+            }
+        },
+    )
+    loaded = ConfigLoader().load(tmp_path)
+    assert loaded.agents.codex.command == ["codex", "exec", "--json"]
+    assert loaded.agents.claude == AppConfig().agents.claude
