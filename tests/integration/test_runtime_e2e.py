@@ -14,6 +14,7 @@ KHÔNG network, KHÔNG clock/random phụ thuộc môi trường.
 """
 
 import asyncio
+import json
 import shutil
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
@@ -45,13 +46,11 @@ _PLAN_RESULT: dict[str, object] = {
 
 
 def _review_result(verdict: str) -> dict[str, object]:
-    return {
-        "id": "r1",
-        "iteration": 0,
-        "verdict": verdict,
-        "comments": [],
-        "created_at": "2026-07-22T12:00:00+00:00",
-    }
+    """Payload agent CHỈ mang phần agent sở hữu (P10-008C): verdict + comments.
+
+    `id`/`iteration`/`created_at` do parser lắp từ metadata điều phối.
+    """
+    return {"verdict": verdict, "comments": []}
 
 
 def _plan_turn() -> list[AgentChunk]:
@@ -265,6 +264,27 @@ async def test_happy_path_saves_review_artifact(tmp_path: Path) -> None:
     review = artifacts.latest(ArtifactKind.REVIEW)
     assert review is not None
     assert review.path.exists()
+
+
+async def test_persisted_review_carries_orchestration_metadata(tmp_path: Path) -> None:
+    """Artifact ghi ra đĩa mang metadata do parser/orchestrator lắp (P10-008C).
+
+    Payload agent chỉ có verdict+comments; ba field còn lại phải tới từ runtime.
+    """
+    container, app, _ = _happy(tmp_path)
+    async with app.run_test() as pilot:
+        await _submit(pilot, "goal")
+        await app.workers.wait_for_complete()
+        runner = _runner_of(app)
+    assert runner.session is not None
+    artifacts = ArtifactManager(container.workspace, runner.session.id)
+    saved = artifacts.latest(ArtifactKind.REVIEW)
+    assert saved is not None
+    payload = json.loads(saved.path.read_text(encoding="utf-8"))
+    assert len(payload["id"]) == 32  # uuid4().hex, không phải "r1" của fixture cũ
+    assert payload["iteration"] == 0  # session.review_iteration lúc review chạy
+    assert datetime.fromisoformat(payload["created_at"]).tzinfo is not None
+    assert payload["verdict"] == "approved"  # phần agent thật sự sở hữu
 
 
 async def test_happy_path_view_model_reaches_done(tmp_path: Path) -> None:

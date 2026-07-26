@@ -271,7 +271,10 @@ class Orchestrator:
             )
             await self._transition(session, State.WAITING_FOR_USER)
             return
-        review = parse_review_result(result)
+        review = parse_review_result(
+            result,
+            iteration=session.review_iteration,
+        )
         session.reviews = [*session.reviews, review]
         self._artifacts.save(
             ArtifactKind.REVIEW,

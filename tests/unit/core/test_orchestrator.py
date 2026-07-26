@@ -52,13 +52,12 @@ _PLAN_RESULT: dict[str, object] = {
 
 
 def _review_result(verdict: str) -> dict[str, object]:
-    return {
-        "id": "r1",
-        "iteration": 0,
-        "verdict": verdict,
-        "comments": [],
-        "created_at": "2026-07-22T12:00:00+00:00",
-    }
+    """Payload agent CHỈ mang phần agent sở hữu (P10-008C): verdict + comments.
+
+    `id`/`iteration`/`created_at` là metadata điều phối — parser tự lắp, agent
+    không được bịa (xem review_parser).
+    """
+    return {"verdict": verdict, "comments": []}
 
 
 def _codex(turns: Sequence[Sequence[AgentChunk]]) -> FakeAdapter:
@@ -185,6 +184,12 @@ async def test_happy_path_reaches_done(tmp_path: Path) -> None:
     assert session.state is State.DONE
     assert session.plan is not None
     assert len(session.reviews) == 1
+    review = session.reviews[0]
+    # Metadata điều phối do hệ thống lắp, KHÔNG lấy từ payload agent (P10-008C).
+    assert len(review.id) == 32  # uuid4().hex
+    assert review.iteration == 0  # = session.review_iteration lúc review
+    assert review.created_at.tzinfo is not None
+    assert review.reviewer is AgentName.CODEX  # default của model
 
 
 async def test_persist_before_act_ordering(tmp_path: Path) -> None:
@@ -283,6 +288,10 @@ async def test_review_retry_then_approve(tmp_path: Path) -> None:
     assert session.state is State.DONE
     assert session.review_iteration == 1
     assert len(session.reviews) == 2
+    # iteration do caller cấp: Orchestrator đếm vòng, agent không biết số này.
+    assert [r.iteration for r in session.reviews] == [0, 1]
+    # id do parser sinh: hai review cùng payload vẫn khác id (agent gửi 0 id nào).
+    assert session.reviews[0].id != session.reviews[1].id
 
 
 async def test_review_retry_exhausted_waits(tmp_path: Path) -> None:
