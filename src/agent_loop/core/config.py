@@ -55,7 +55,7 @@ class AgentsConfig(_StrictModel):
     )
     claude: AgentConfig = Field(
         default_factory=lambda: AgentConfig(
-            command=["claude", "--print", "--output-format", "stream-json"],
+            command=["claude", "--print", "--output-format", "stream-json", "--verbose"],
             capabilities=["implement", "test"],
         )
     )
@@ -67,6 +67,7 @@ class LimitsConfig(_StrictModel):
     max_review_iterations: int = 3
     max_check_retries: int = 2
     auto_accept_plan: bool = False
+    check_timeout_s: float | None = Field(default=900.0, gt=0)
 
 
 class ContextConfig(_StrictModel):

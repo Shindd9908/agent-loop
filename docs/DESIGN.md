@@ -59,7 +59,7 @@ Chú thích lớp: **D**=domain, **C**=core (use-case + collaborator concrete), 
 | **AsyncProcessRunner** | I | Spawn subprocess, stream stdout/stderr, timeout, cancel | Không biết agent nào |
 | **JsonlEventStore / FileStateRepository** | I | Append-only event log; snapshot state atomic | — |
 | **ShellCheckRunner** | I | Chạy các lệnh check deterministic (lint/test/typecheck) | Không phán xét ngoài exit-code/pattern |
-| **ViewModel** | P | Projection *đọc-sẵn* cho UI (phase/agent/progress/issues/checks/context/iteration/timeline); build từ event | Không chứa business logic |
+| **ViewModel** | P | Projection *đọc-sẵn* cho UI (phase/agent/progress/plan/issues/checks/context/iteration/timeline); build từ event | Không chứa business logic |
 | **TUI (Textual)** | P | Render **ViewModel** (không subscribe event trực tiếp); nhận input user | Không business logic; render thuần |
 | **CLI (Typer)** | P | Entry point: `agent-loop`, `init`, `resume`, `--version` | — |
 
@@ -442,11 +442,30 @@ class ConfigLoader:
 # presentation/tui/view_model.py
 class ViewModel(BaseModel):
     phase: State; running_agent: AgentName | None; progress: float
+    plan: Plan | None                                             # P12-001
     review_issues: list[ReviewComment]; checks: list[CheckResult]
     context: ContextStatus | None; iteration: int; timeline: list[TimelineNode]
 class ViewModelBuilder:
     def apply(self, e: Event) -> ViewModel: ...                   # UI chỉ render kết quả này
 ```
+
+**Sửa đổi P12-001 — payload event nuôi read-model.** Bản gốc để mọi event ngoài
+`STATE_CHANGED`/`POLICY_DENIED`/`SPEC_CHANGE_REQUIRED` mang `payload={}`, nên
+`ViewModel.checks`/`review_issues` không có nguồn dữ liệu và TUI chỉ hiện được
+dòng thời gian state — người dùng ở `WAITING_FOR_USER` không đọc được plan mà họ
+đang được hỏi để duyệt. Ba event nay mang nội dung:
+
+| Event | Payload | Field read-model |
+|---|---|---|
+| `PLAN_PRODUCED` | `{summary, tasks[]}` | `plan` |
+| `CHECKS_RAN` | `{results[]}` (dump đầy đủ `CheckResult`) | `checks` |
+| `REVIEW_PRODUCED` | `{verdict, iteration, comments[]}` | `review_issues`, `iteration` |
+
+`progress` và `context` vẫn trung tính — chưa event nào mang chúng. Read-model
+KHÔNG đọc Session/artifact/đĩa: chỉ fold payload. Payload sai hình dạng bị BỎ QUA
+(giữ giá trị trước) thay vì raise, vì `EventBus` fail-fast sẽ ném lỗi UI ngược vào
+vòng lặp Orchestrator; nhờ vậy event log ghi trước P12-001 (payload rỗng) vẫn fold
+được.
 
 ---
 
@@ -1130,6 +1149,7 @@ checks:
 
 limits:
   max_review_iterations: 3
+  check_timeout_s: 900
   max_check_retries: 2
   auto_accept_plan: false
 

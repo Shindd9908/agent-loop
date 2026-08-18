@@ -40,6 +40,7 @@ def test_missing_key_uses_default(tmp_path: Path) -> None:
     loaded = ConfigLoader().load(tmp_path)
     assert loaded.limits.max_review_iterations == 9
     assert loaded.limits.max_check_retries == 2
+    assert loaded.limits.check_timeout_s == 900.0
     assert loaded.limits.auto_accept_plan is False
     assert loaded.agents == AppConfig().agents
     assert loaded.workflow_file == "workflow.yaml"
@@ -274,3 +275,65 @@ def test_codex_command_stays_one_flat_sequence(tmp_path: Path) -> None:
     loaded = ConfigLoader().load(tmp_path)
     assert loaded.agents.codex.command == ["codex", "exec", "--json"]
     assert loaded.agents.claude == AppConfig().agents.claude
+
+
+# ── Claude command contract (P10-009B) ────────────────────────────────────
+
+# Thứ tự khớp `ClaudeAdapter._DEFAULT_COMMAND`: CLI thật yêu cầu `--verbose` khi
+# dùng `--print --output-format stream-json` (thiếu → exit 1, stdout rỗng).
+_CLAUDE_COMMAND = ["claude", "--print", "--output-format", "stream-json", "--verbose"]
+
+
+def test_claude_default_command_is_the_frozen_contract() -> None:
+    assert AppConfig().agents.claude.command == _CLAUDE_COMMAND
+
+
+def test_shipped_config_template_claude_command_matches_default() -> None:
+    """Template đóng gói và default trong code KHÔNG được lệch nhau."""
+    shipped = yaml.safe_load(_SHIPPED_CONFIG.read_text(encoding="utf-8"))
+    assert shipped["agents"]["claude"]["command"] == _CLAUDE_COMMAND
+
+
+def test_claude_command_has_no_drift_between_code_and_template() -> None:
+    """Một default chuẩn duy nhất: so trực tiếp code ↔ template, không qua hằng số."""
+    shipped = yaml.safe_load(_SHIPPED_CONFIG.read_text(encoding="utf-8"))
+    assert shipped["agents"]["claude"]["command"] == AppConfig().agents.claude.command
+
+
+def test_claude_command_contains_verbose_exactly_once() -> None:
+    """Cờ lặp lại là dấu hiệu merge sai; CLI cần đúng một `--verbose`."""
+    assert AppConfig().agents.claude.command.count("--verbose") == 1
+
+
+def test_claude_command_keeps_stream_json_output_format() -> None:
+    """Parser P10-009 chỉ đọc được stream-json; đổi format là phá hợp đồng transport."""
+    command = AppConfig().agents.claude.command
+    assert command[command.index("--output-format") + 1] == "stream-json"
+
+
+def test_claude_command_stays_one_flat_sequence(tmp_path: Path) -> None:
+    """Không đổi shape field: vẫn là 1 list[str] phẳng, ghi đè được từ YAML."""
+    assert all(isinstance(part, str) for part in AppConfig().agents.claude.command)
+    _write_config(
+        tmp_path,
+        {
+            "agents": {
+                "claude": {
+                    "command": ["claude", "--print"],
+                    "capabilities": ["implement", "test"],
+                }
+            }
+        },
+    )
+    loaded = ConfigLoader().load(tmp_path)
+    assert loaded.agents.claude.command == ["claude", "--print"]
+    assert loaded.agents.codex == AppConfig().agents.codex
+
+def test_non_positive_check_timeout_is_rejected(tmp_path: Path) -> None:
+    _write_config(tmp_path, {"limits": {"check_timeout_s": 0}})
+    with pytest.raises(ValidationError):
+        ConfigLoader().load(tmp_path)
+
+def test_check_timeout_can_be_disabled(tmp_path: Path) -> None:
+    _write_config(tmp_path, {"limits": {"check_timeout_s": None}})
+    assert ConfigLoader().load(tmp_path).limits.check_timeout_s is None

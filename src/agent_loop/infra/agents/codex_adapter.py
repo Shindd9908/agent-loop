@@ -20,6 +20,7 @@ Caps cố định {PLAN,SPLIT,REVIEW}; `result` = dict JSON thô (KHÔNG validat
 """
 
 import json
+import re
 from collections.abc import Iterable, Sequence
 
 from ...domain.enums import AgentName, Capability
@@ -40,6 +41,11 @@ _ITEM_COMPLETED = "item.completed"
 _TOP_LEVEL_ERROR = "error"
 _ITEM_AGENT_MESSAGE = "agent_message"
 _ITEM_ERROR = "error"
+
+# Fence bọc TRỌN chuỗi: ```[lang]\n …payload… \n``` (whitespace hai đầu cho phép).
+# `\Z` neo cuối chuỗi nên prose sau fence KHÔNG khớp; `(?s)` để payload đa dòng.
+_FENCE = re.compile(r"\A\s*```[^\n`]*\n(.*?)\n?```\s*\Z", re.DOTALL)
+_FENCE_MARKER = "```"
 
 
 class CodexAdapter(BaseCliAdapter):
@@ -140,7 +146,7 @@ class CodexAdapter(BaseCliAdapter):
                 AgentChunk(kind="error", text="turn completed without agent message")
             ]
         try:
-            payload = json.loads(pending)
+            payload = json.loads(_unfence(pending))
         except json.JSONDecodeError:
             return [
                 AgentChunk(kind="error", text=f"invalid result JSON: {pending!r}")
@@ -160,6 +166,22 @@ class CodexAdapter(BaseCliAdapter):
         if isinstance(error, dict):
             return _text_of(error.get("message"))
         return _text_of(error)
+
+
+def _unfence(text: str) -> str:
+    """Bỏ ĐÚNG một khối ```-fence bọc toàn bộ `text`; ngược lại trả nguyên trạng (P10-014).
+
+    Template đã cấm fence tường minh (P10-011) nhưng model thật vẫn đôi khi bọc
+    `​```json` — DEF-4. Chỉ chấp nhận fence bao TRỌN chuỗi (cho phép whitespace hai
+    đầu). KHÔNG phải markdown parser: prose trước/sau, hay nhiều khối fence, đều
+    trả về nguyên trạng để `json.loads` từ chối như trước.
+    """
+    match = _FENCE.match(text)
+    if match is None:
+        return text
+    inner = match.group(1)
+    # Còn ``` bên trong ⇒ không phải MỘT khối duy nhất (vd hai block liền nhau).
+    return text if _FENCE_MARKER in inner else inner
 
 
 def _text_of(value: object) -> str:

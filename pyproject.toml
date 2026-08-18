@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "agent-loop"
 version = "0.1.0"
 description = "Local-first AI Agent Orchestrator — điều phối Codex (planner/reviewer) và Claude (implementer)."
+license = {file = "LICENSE"}
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "typer",
@@ -21,6 +23,7 @@ dev = [
     "pytest-asyncio",
     "ruff",
     "mypy",
+    "build",
 ]
 
 [project.scripts]

@@ -9,6 +9,10 @@ Phủ (approved test list):
 - command KHÔNG gọi Orchestrator, KHÔNG lưu Session.
 - không import/gọi prompt/agent/check.
 - CLI help liệt kê lệnh resume.
+
+P11: `resume` có preflight "dự án đã init" (chỉ kiểm tra config tồn tại), nên mọi
+test dựng session trực tiếp qua SessionService phải seed `.agent-loop/config.yaml`.
+`_create_session` lo việc đó để thân test giữ nguyên ý định ban đầu.
 """
 
 import ast
@@ -32,8 +36,20 @@ from agent_loop.infra.persistence.jsonl_event_store import JsonlEventStore
 runner = CliRunner()
 
 
+def _init_project(project_dir: Path) -> None:
+    """Seed `.agent-loop/config.yaml` để qua preflight "đã init" của `resume` (P11).
+
+    File rỗng là hợp lệ: `ConfigLoader` trả `AppConfig()` mặc định khi YAML rỗng,
+    nên seed này không thay đổi cấu hình mà test đang giả định.
+    """
+    runtime = project_dir / ".agent-loop"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "config.yaml").write_text("# seeded by tests\n", encoding="utf-8")
+
+
 async def _create_session(project_dir: Path, *, goal: str = "g") -> str:
     """Tạo một session (IDLE) dưới project_dir/.agent-loop; trả session_id."""
+    _init_project(project_dir)
     ws = WorkspaceManager(root=project_dir / ".agent-loop")
     svc = SessionService(ws, FileStateRepository(ws))
     session = await svc.create(goal, project_dir, AppConfig())
@@ -95,6 +111,9 @@ def test_resume_defaults_project_dir_to_cwd(tmp_path: Path, monkeypatch) -> None
 
 
 def test_resume_missing_session_exit_one(tmp_path: Path) -> None:
+    # Dự án đã init nhưng không có session: phải là lỗi "not found", KHÔNG phải
+    # lỗi preflight — đó là điều phân biệt hai nhánh.
+    _init_project(tmp_path)
     result = runner.invoke(app, ["resume", "nope", str(tmp_path)])
     assert result.exit_code == 1
     assert "Session not found: nope" in result.output

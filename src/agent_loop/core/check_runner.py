@@ -11,8 +11,8 @@ Frozen rulings (P7-002):
   ProcessRunner protocol + PolicyEngine (KHÔNG import AsyncProcessRunner).
 - `run_all(checks, *, cwd) -> list[CheckResult]`.
 - Trước mỗi check: `policy.guard(PolicyAction.SHELL)`; PolicyDenied propagate ngay.
-- `timeout_s=None`; TimeoutError propagate; spawn failure propagate; KHÔNG bao giờ
-  chế `CheckResult` giả khi lỗi.
+- `timeout_s` được inject qua constructor; TimeoutError propagate; spawn failure
+  propagate; KHÔNG bao giờ chế `CheckResult` giả khi lỗi.
 - Tuần tự nghiêm, giữ thứ tự input; stdout/stderr gom độc lập, giữ thứ tự dòng.
 - Giữ 200 dòng cuối (`_TAIL_LINES`) cho mỗi tail.
 - `passed == (exit_code == 0)`; không có exit event → DomainError.
@@ -37,9 +37,18 @@ _TAIL_LINES = 200
 class ShellCheckRunner:
     """Chạy các `CheckSpec` tuần tự qua ProcessRunner; gate SHELL qua PolicyEngine."""
 
-    def __init__(self, runner: ProcessRunner, policy: PolicyEngine) -> None:
+    def __init__(
+        self,
+        runner: ProcessRunner,
+        policy: PolicyEngine,
+        *,
+        timeout_s: float | None = 900.0,
+    ) -> None:
         self._runner = runner
         self._policy = policy
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("check timeout must be positive or None")
+        self._timeout_s = timeout_s
 
     async def run_all(
         self, checks: list[CheckSpec], *, cwd: Path
@@ -61,7 +70,7 @@ class ShellCheckRunner:
         start = time.perf_counter()
         # Spawn failure / TimeoutError propagate ra ngoài (KHÔNG chế CheckResult).
         async for event in self._runner.spawn(
-            spec.command, cwd=cwd, env=None, stdin=None, timeout_s=None
+            spec.command, cwd=cwd, env=None, stdin=None, timeout_s=self._timeout_s
         ):
             if event.kind == "stdout":
                 if event.line is not None:

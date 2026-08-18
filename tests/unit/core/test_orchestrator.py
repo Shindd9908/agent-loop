@@ -6,7 +6,8 @@ ArtifactManager/WorkspaceManager/HumanInstructionQueue) + JsonlEventStore/
 FileStateRepository trên tmp_path. Phủ: happy path→DONE; checks retry; review
 retry; retry exhausted→WAITING_FOR_USER; SPEC_CHANGE_REQUIRED→WAITING_FOR_USER;
 instruction enqueue+merge; persist-before-act ordering; fatal error→FAILED;
-CancelledError propagate. POLICY_DENIED không test (unreachable ở Phase 7).
+CancelledError propagate. POLICY_DENIED: P10-013 làm nó reachable (SHELL bị deny
+trong CheckRunner) nên đã có test — xem mục 'policy denied'.
 """
 
 from collections.abc import AsyncIterator, Sequence
@@ -27,7 +28,13 @@ from agent_loop.core.prompt_manager import PromptManager
 from agent_loop.core.review_loop import ReviewLoop
 from agent_loop.core.workflow_engine import WorkflowEngine
 from agent_loop.core.workspace import WorkspaceManager
-from agent_loop.domain.enums import AgentName, Capability, EventType, State
+from agent_loop.domain.enums import (
+    AgentName,
+    Capability,
+    EventType,
+    PolicyAction,
+    State,
+)
 from agent_loop.domain.errors import DomainError
 from agent_loop.domain.events import Event
 from agent_loop.domain.models import PolicyConfig, Session, WorkflowState
@@ -135,20 +142,23 @@ def _build(
     exit_codes: Sequence[int] = (0,),
     max_review: int = 3,
     max_check: int = 2,
+    policy_config: PolicyConfig | None = None,
 ) -> Orchestrator:
     ws = WorkspaceManager(root=tmp_path / ".agent-loop")
     prompts = PromptManager(_PROMPTS)
     artifacts = ArtifactManager(ws, "sess1")
     engine = WorkflowEngine()
     defn = engine.load(_WORKFLOW, _AGENTS)
+    # Cùng MỘT PolicyConfig cho check_runner và orchestrator: policy thật, không stub.
+    policy = PolicyEngine(policy_config if policy_config is not None else PolicyConfig())
     return Orchestrator(
         workflow_engine=engine,
         workflow_def=defn,
         planning_service=PlanningService(prompts, artifacts),
-        check_runner=ShellCheckRunner(_FakeRunner(exit_codes), PolicyEngine(PolicyConfig())),
+        check_runner=ShellCheckRunner(_FakeRunner(exit_codes), policy),
         review_loop=ReviewLoop(max_review_iterations=max_review, max_check_retries=max_check),
         instruction_queue=HumanInstructionQueue(),
-        policy=PolicyEngine(PolicyConfig()),
+        policy=policy,
         decision_log=DecisionLog(ws, "sess1"),
         prompts=prompts,
         artifacts=artifacts,
@@ -545,6 +555,81 @@ async def test_abort_state_changed_payload(tmp_path: Path) -> None:
     }
 
 
+async def test_plan_produced_payload_carries_summary_and_tasks(tmp_path: Path) -> None:
+    """P12-001: TUI chỉ có nguồn dữ liệu nếu event mang nội dung plan."""
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([]),
+        reviewer=_codex([]),
+    )
+    await orch.run(_session(tmp_path, auto_accept=False))
+    produced = [e for e in await _events(tmp_path) if e.type is EventType.PLAN_PRODUCED]
+    assert produced[0].payload == {
+        "summary": "do it",
+        "tasks": [{"id": "t1", "title": "T1", "detail": "d1", "done": False}],
+    }
+
+
+async def test_checks_ran_payload_carries_results(tmp_path: Path) -> None:
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([[AgentChunk(kind="delta", text="patch")]]),
+        reviewer=_codex([[AgentChunk(kind="result", result=_review_result("approved"))]]),
+        exit_codes=[0],
+    )
+    await orch.run(_session(tmp_path))
+    ran = [e for e in await _events(tmp_path) if e.type is EventType.CHECKS_RAN]
+    results = ran[0].payload["results"]
+    assert isinstance(results, list)
+    assert results[0]["name"] == "lint"
+    assert results[0]["passed"] is True
+    # Dump ĐẦY ĐỦ CheckResult: read-model dựng lại model từ payload này.
+    assert set(results[0]) == {
+        "name",
+        "command",
+        "exit_code",
+        "passed",
+        "stdout_tail",
+        "stderr_tail",
+        "duration_s",
+    }
+
+
+async def test_review_produced_payload_carries_verdict_and_comments(tmp_path: Path) -> None:
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([[AgentChunk(kind="delta", text="patch")]]),
+        reviewer=_codex(
+            [
+                [
+                    AgentChunk(
+                        kind="result",
+                        result={
+                            "verdict": "approved",
+                            "comments": [
+                                {"file": "a.py", "line": 1, "body": "ok", "severity": "info"}
+                            ],
+                        },
+                    )
+                ]
+            ]
+        ),
+        exit_codes=[0],
+    )
+    await orch.run(_session(tmp_path))
+    produced = [e for e in await _events(tmp_path) if e.type is EventType.REVIEW_PRODUCED]
+    payload = produced[0].payload
+    assert payload["verdict"] == "approved"
+    assert payload["iteration"] == 0
+    comments = payload["comments"]
+    assert isinstance(comments, list)
+    assert comments[0]["body"] == "ok"
+    assert comments[0]["severity"] == "info"
+
+
 async def test_user_responded_payload_is_empty(tmp_path: Path) -> None:
     # USER_RESPONDED chưa có payload contract → payload={} (Phase-7 ruling 1).
     await _idle_orch(tmp_path).approve(_waiting(tmp_path))
@@ -652,3 +737,198 @@ async def test_abort_is_terminal_second_abort_rejected(tmp_path: Path) -> None:
     session = await orch.abort(_waiting(tmp_path))
     with pytest.raises(DomainError, match="got failed"):
         await orch.abort(session)
+
+
+# ── policy denied (P10-013, DEF-3) ─────────────────────────────────────────
+#
+# Smoke P10-010 (DEF-3): `allow_shell: false` → `ShellCheckRunner.guard` raise
+# `PolicyDenied`, exception chạy qua `except Exception` chung nên log CHỈ có
+# `error{}` trần rồi FAILED. `EventType.POLICY_DENIED` và payload `{action,reason}`
+# đã có sẵn trong hợp đồng freeze nhưng KHÔNG ai phát. Ruling 6 của P7-005C gọi nó
+# "unreachable ở Phase 7" — đúng lúc đó, sai từ khi checks chạy lệnh thật.
+#
+# `PolicyDenied` là con của `DomainError` nên nhánh bắt riêng PHẢI đứng trước
+# `except Exception`; các test dưới ghim cả thứ tự đó lẫn payload.
+
+_DENY_SHELL = PolicyConfig(allow_shell=False)
+
+
+def _deny_shell_orch(tmp_path: Path) -> Orchestrator:
+    """Orchestrator chạy tới CHECKING rồi bị deny SHELL (không stub engine)."""
+    return _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([[AgentChunk(kind="delta", text="impl")]]),
+        reviewer=_codex([[AgentChunk(kind="result", result=_review_result("approved"))]]),
+        policy_config=_DENY_SHELL,
+    )
+
+
+async def test_shell_denial_emits_policy_denied(tmp_path: Path) -> None:
+    session = await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.POLICY_DENIED in types
+    assert session.state is State.FAILED
+
+
+async def test_policy_denied_payload_is_action_and_reason(tmp_path: Path) -> None:
+    """Payload đúng hai khóa hợp đồng freeze, giá trị lấy từ chính exception."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    denied = [e for e in await _events(tmp_path) if e.type is EventType.POLICY_DENIED]
+    assert len(denied) == 1
+    assert denied[0].payload == {
+        "action": PolicyAction.SHELL.value,
+        "reason": "action 'shell' denied by policy",
+    }
+
+
+async def test_policy_denied_payload_keys_match_frozen_contract(tmp_path: Path) -> None:
+    """Không thêm/bớt khóa: khớp `EXPECTED_PAYLOAD_KEYS[POLICY_DENIED]`."""
+    from agent_loop.domain.events import EXPECTED_PAYLOAD_KEYS
+
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    denied = [e for e in await _events(tmp_path) if e.type is EventType.POLICY_DENIED]
+    expected = EXPECTED_PAYLOAD_KEYS[EventType.POLICY_DENIED]
+    assert tuple(sorted(denied[0].payload)) == tuple(sorted(expected))
+
+
+async def test_policy_denied_precedes_error_and_state_changed(tmp_path: Path) -> None:
+    """Thứ tự bắt buộc: POLICY_DENIED → ERROR → STATE_CHANGED(→failed)."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    events = await _events(tmp_path)
+    denied_at = next(e.seq for e in events if e.type is EventType.POLICY_DENIED)
+    error_at = next(e.seq for e in events if e.type is EventType.ERROR)
+    failed_at = next(
+        e.seq
+        for e in events
+        if e.type is EventType.STATE_CHANGED and e.payload.get("dst") == State.FAILED.value
+    )
+    assert denied_at < error_at < failed_at
+
+
+async def test_policy_denied_tail_is_exactly_denied_error_state_changed(
+    tmp_path: Path,
+) -> None:
+    """Ba event cuối đúng thứ tự, không chèn gì ở giữa."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    tail = [e.type for e in await _events(tmp_path)][-3:]
+    assert tail == [EventType.POLICY_DENIED, EventType.ERROR, EventType.STATE_CHANGED]
+
+
+async def test_policy_denied_final_state_is_failed(tmp_path: Path) -> None:
+    session = await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    assert session.state is State.FAILED
+
+
+async def test_policy_denied_does_not_route_to_waiting_for_user(tmp_path: Path) -> None:
+    """Deny KHÔNG escalate cho user (giữ nguyên đường lỗi hiện tại)."""
+    session = await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    assert session.state is not State.WAITING_FOR_USER
+    types = [e.type for e in await _events(tmp_path)]
+    # USER_INPUT_REQUESTED chỉ thuộc nhánh escalate — không được xuất hiện ở đây.
+    assert EventType.USER_INPUT_REQUESTED not in types
+
+
+async def test_policy_denied_persisted_snapshot_is_failed(tmp_path: Path) -> None:
+    """Snapshot trên ĐĨA cũng FAILED (persist, không chỉ object in-memory)."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    reloaded = await FileStateRepository(ws).load("sess1")
+    assert reloaded is not None
+    assert reloaded.state is State.FAILED
+
+
+async def test_one_denial_emits_exactly_one_policy_denied(tmp_path: Path) -> None:
+    """Một PolicyDenied = đúng một event (không double-emit, không retry)."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert types.count(EventType.POLICY_DENIED) == 1
+    assert types.count(EventType.ERROR) == 1
+
+
+async def test_policy_denied_seq_strictly_increasing(tmp_path: Path) -> None:
+    """seq vẫn tăng đơn điệu 1..n sau khi chèn event mới."""
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    seqs = [e.seq for e in await _events(tmp_path)]
+    assert seqs == sorted(seqs)
+    assert len(seqs) == len(set(seqs))
+    assert seqs == list(range(1, len(seqs) + 1))
+
+
+async def test_policy_denied_events_carry_session_id(tmp_path: Path) -> None:
+    await _deny_shell_orch(tmp_path).run(_session(tmp_path))
+    denied = [e for e in await _events(tmp_path) if e.type is EventType.POLICY_DENIED]
+    assert denied[0].session_id == "sess1"
+
+
+async def test_policy_denied_reaches_event_bus(tmp_path: Path) -> None:
+    """append → publish giữ nguyên: subscriber thấy POLICY_DENIED."""
+    orch = _deny_shell_orch(tmp_path)
+    seen: list[Event] = []
+
+    async def spy(event: Event) -> None:
+        seen.append(event)
+
+    orch._event_bus.subscribe(spy)
+    await orch.run(_session(tmp_path))
+    assert [e.type for e in seen if e.type is EventType.POLICY_DENIED]
+
+
+async def test_generic_exception_emits_no_policy_denied(tmp_path: Path) -> None:
+    """Lỗi thường vẫn đi đường cũ: ERROR, KHÔNG có POLICY_DENIED."""
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([[AgentChunk(kind="error", text="boom")]]),
+        reviewer=_codex([]),
+    )
+    session = await orch.run(_session(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.POLICY_DENIED not in types
+    assert EventType.ERROR in types
+    assert session.state is State.FAILED
+
+
+async def test_domain_error_emits_no_policy_denied(tmp_path: Path) -> None:
+    """`PolicyDenied` là con của `DomainError` — nhưng DomainError thường thì không."""
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result={"bad": "payload"})]]),
+        implementer=_claude([]),
+        reviewer=_codex([]),
+    )
+    session = await orch.run(_session(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.POLICY_DENIED not in types
+    assert session.state is State.FAILED
+
+
+async def test_cancelled_error_emits_no_policy_denied(tmp_path: Path) -> None:
+    """CancelledError propagate nguyên trạng: không event nào bị thêm."""
+    import asyncio
+
+    orch = _build(
+        tmp_path,
+        planner=_CancelAdapter(),  # type: ignore[arg-type]
+        implementer=_claude([]),
+        reviewer=_codex([]),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await orch.run(_session(tmp_path))
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.POLICY_DENIED not in types
+    assert EventType.ERROR not in types
+
+
+async def test_happy_path_emits_no_policy_denied(tmp_path: Path) -> None:
+    """Không hồi quy: run thành công vẫn sạch (allow_shell mặc định true)."""
+    orch = _build(
+        tmp_path,
+        planner=_codex([[AgentChunk(kind="result", result=dict(_PLAN_RESULT))]]),
+        implementer=_claude([[AgentChunk(kind="delta", text="impl")]]),
+        reviewer=_codex([[AgentChunk(kind="result", result=_review_result("approved"))]]),
+    )
+    session = await orch.run(_session(tmp_path))
+    assert session.state is State.DONE
+    types = [e.type for e in await _events(tmp_path)]
+    assert EventType.POLICY_DENIED not in types

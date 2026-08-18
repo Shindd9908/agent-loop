@@ -6,12 +6,13 @@ subscribe event thô để render — worker fold event qua builder rồi đẩy
 xuống widget.
 
 Frozen rulings (P9-003D):
-1. `AgentLoopApp(App[None])`; sở hữu bus + builder + 5 widget.
+1. `AgentLoopApp(App[None])`; sở hữu bus + builder + 7 widget (P12-001 thêm
+   `PlanPanel`/`ChecksPanel`; trước đó là 5).
 2. Startup: tạo widget (`compose`) → mount → subscribe bus ĐÚNG MỘT chỗ (`on_mount`).
 3. Đúng MỘT worker: nhận `Event` từ bus → `builder.apply(event)` → update widget.
    KHÔNG batching/debounce/buffering/polling/gather/create_task ngoài worker đó.
-4. Mỗi `ViewModel` đẩy tới StateBadge/TimelinePanel/ReviewPanel/ContextGauge.
-   `GoalInput` KHÔNG bao giờ nhận update.
+4. Mỗi `ViewModel` đẩy tới StateBadge/TimelinePanel/PlanPanel/ChecksPanel/
+   ReviewPanel/ContextGauge. `GoalInput` KHÔNG bao giờ nhận update.
 5. Submit goal: KHÔNG gọi Orchestrator trực tiếp — phát callback do App sở hữu.
    KHÔNG tự động bắt đầu planning.
 
@@ -28,9 +29,15 @@ Reuse nhiều session + key binding (P10-005A):
    snapshot trung tính. Gọi ĐÚNG MỘT chỗ — ngay trước `on_goal` trong
    `on_input_submitted` — để read-model sẵn sàng cho `session_id` mới. KHÔNG chạm
    Orchestrator/Session/persistence, KHÔNG emit event, KHÔNG reset khi inject.
-10. Binding hành động: ctrl+p (approve) / ctrl+r (continue) / ctrl+q (abort), tất cả
+10. Binding hành động: ctrl+p (approve) / ctrl+r (continue) / ctrl+b (abort), tất cả
     `priority=True` vì `Input` đang focus xử lý key trước App. Ba key này KHÔNG đụng
     phím sửa text của `Input`; ctrl+a/ctrl+x trả lại cho `Input` (home/cut).
+    **Sửa đổi (P12-002)**: abort dời từ ctrl+q sang ctrl+b. Bản cũ đè ctrl+q của
+    Textual (`action="quit"`) nên app KHÔNG còn phím thoát nào: ctrl+c chạy
+    `action_help_quit`, đi tìm binding quit để mách người dùng, không thấy, rồi im
+    lặng — muốn ra phải kill tiến trình. Tệ hơn: ctrl+q là phím thoát theo phản xạ,
+    mà ở đây bấm vào là abort session thành FAILED. Trả ctrl+q về cho quit (kế thừa
+    từ `App`, không khai báo lại ở đây) và đặt abort ở một phím không phản xạ.
 
 Error surface (P10-006) — lỗi runtime phải THẤY được, không kẹt im lặng (R1):
 11. App sở hữu ĐÚNG MỘT chuỗi lỗi tạm `self.error: str | None`. Thuần presentation:
@@ -54,14 +61,23 @@ from collections.abc import Callable
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
+from textual.content import Content
 from textual.widgets import Footer, Header
 from textual.worker import Worker, WorkerState
 
 from ...core.event_bus import EventBus
 from ...domain.events import Event
 from .view_model import ViewModel, ViewModelBuilder
-from .widgets import ContextGauge, GoalInput, ReviewPanel, StateBadge, TimelinePanel
+from .widgets import (
+    ChecksPanel,
+    ContextGauge,
+    GoalInput,
+    PlanPanel,
+    ReviewPanel,
+    StateBadge,
+    TimelinePanel,
+)
 
 GoalCallback = Callable[[str], None]
 ActionCallback = Callable[[], None]
@@ -97,10 +113,13 @@ class AgentLoopApp(App[None]):
     # Hành động WAITING_FOR_USER (P10-003) — chỉ phát callback, không gọi Orchestrator.
     # `priority=True` (P10-005A ruling 10): `Input` đang focus xử lý key TRƯỚC App,
     # nên binding thường không bao giờ nổi lên. Ba key này không đụng phím sửa text.
+    # ctrl+q KHÔNG có ở đây một cách CÓ CHỦ Ý: để nguyên binding `quit` kế thừa từ
+    # `App` (P12-002). Khai báo lại key đó cho hành động khác là xóa sạch đường
+    # thoát của app.
     BINDINGS = [
         Binding("ctrl+p", "approve", "Approve", priority=True),
         Binding("ctrl+r", "continue", "Continue", priority=True),
-        Binding("ctrl+q", "abort", "Abort", priority=True),
+        Binding("ctrl+b", "abort", "Abort", priority=True),
     ]
 
     def __init__(
@@ -128,21 +147,33 @@ class AgentLoopApp(App[None]):
         self.view_model = ViewModel()
         self.state_badge = StateBadge()
         self.timeline_panel = TimelinePanel()
+        self.plan_panel = PlanPanel()
+        self.checks_panel = ChecksPanel()
         self.review_panel = ReviewPanel()
         self.context_gauge = ContextGauge()
         self.goal_input = GoalInput()
 
     # ── composition ────────────────────────────────────────────────────────
     def compose(self) -> ComposeResult:
-        """Tạo cây widget (ruling 2): badge/timeline/review/gauge + ô nhập goal."""
+        """Tạo cây widget (ruling 2): badge/timeline/plan/checks/review/gauge + goal.
+
+        Plan đứng ngay dưới timeline vì đó là thứ người dùng phải đọc để bấm
+        approve. Phần hiển thị nằm trong `VerticalScroll` còn `GoalInput` là anh
+        em của nó, KHÔNG nằm trong: với `Vertical` phẳng, plan + checks + timeline
+        cộng lại vượt chiều cao terminal và đẩy ô nhập goal ra ngoài màn hình
+        (đo được ở 80x24 và 142x33 — goal_input rơi xuống y=35). Vùng cuộn co lại
+        theo không gian còn lại nên ô nhập luôn thấy được.
+        """
         yield Header()
-        yield Vertical(
+        yield VerticalScroll(
             self.state_badge,
             self.timeline_panel,
+            self.plan_panel,
+            self.checks_panel,
             self.review_panel,
             self.context_gauge,
-            self.goal_input,
         )
+        yield self.goal_input
         yield Footer()
 
     def on_mount(self) -> None:
@@ -162,17 +193,21 @@ class AgentLoopApp(App[None]):
         self._render(self.view_model)
 
     def _render(self, vm: ViewModel) -> None:
-        """Đẩy `vm` tới 4 widget hiển thị; `GoalInput` không nhận update (ruling 4).
+        """Đẩy `vm` tới 6 widget hiển thị; `GoalInput` không nhận update (ruling 4).
 
         Có lỗi UI → `StateBadge` render "ERROR: <message>" thay cho phase (ruling 14);
-        không có lỗi → y như trước. Ba widget còn lại luôn theo `ViewModel` (lỗi là
+        không có lỗi → y như trước. Các widget còn lại luôn theo `ViewModel` (lỗi là
         chuyện của presentation, KHÔNG chạm read-model).
         """
         if self.error is None:
             self.state_badge.update_from(vm)
         else:
-            self.state_badge.update(f"{_ERROR_PREFIX}{self.error}")
+            # `Content` như mọi panel khác (widgets ruling 9): message lỗi có thể
+            # chứa `[...]` và Rich markup sẽ nuốt mất đoạn đó.
+            self.state_badge.update(Content(f"{_ERROR_PREFIX}{self.error}"))
         self.timeline_panel.update_from(vm)
+        self.plan_panel.update_from(vm)
+        self.checks_panel.update_from(vm)
         self.review_panel.update_from(vm)
         self.context_gauge.update_from(vm)
 

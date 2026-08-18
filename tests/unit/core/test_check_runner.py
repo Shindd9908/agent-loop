@@ -32,6 +32,7 @@ class _FakeRunner:
     def __init__(self, scripts: Sequence[Sequence[ProcessEvent]]) -> None:
         self._scripts = [list(s) for s in scripts]
         self._index = 0
+        self.timeouts: list[float | None] = []
         self.spawn_count = 0
 
     def spawn(
@@ -43,6 +44,7 @@ class _FakeRunner:
         stdin: str | None = None,
         timeout_s: float | None = None,
     ) -> AsyncIterator[ProcessEvent]:
+        self.timeouts.append(timeout_s)
         self.spawn_count += 1
         script = self._scripts[self._index]
         self._index += 1
@@ -239,3 +241,13 @@ async def test_required_is_ignored(tmp_path: Path) -> None:
     scr = ShellCheckRunner(runner, _policy())
     [result] = await scr.run_all([_spec(required=False)], cwd=tmp_path)
     assert result.passed is False
+
+async def test_configured_timeout_is_forwarded(tmp_path: Path) -> None:
+    runner = _FakeRunner([[_exit(0)]])
+    scr = ShellCheckRunner(runner, _policy(), timeout_s=12.5)
+    await scr.run_all([_spec()], cwd=tmp_path)
+    assert runner.timeouts == [12.5]
+
+def test_non_positive_timeout_is_rejected() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        ShellCheckRunner(_FakeRunner([]), _policy(), timeout_s=0)

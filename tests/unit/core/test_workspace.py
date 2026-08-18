@@ -195,3 +195,10 @@ def test_checkpoint_commit_raises_not_implemented(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     with pytest.raises(NotImplementedError):
         ws.checkpoint_commit("label")
+
+@pytest.mark.parametrize(
+    "session_id", ["", ".", "..", "../outside", "nested/id", "nested\\id", "/absolute"]
+)
+def test_session_path_rejects_path_like_identifiers(tmp_path: Path, session_id: str) -> None:
+    with pytest.raises(ValueError, match="path-safe"):
+        _ws(tmp_path).session_dir(session_id)

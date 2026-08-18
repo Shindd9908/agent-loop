@@ -4,6 +4,9 @@ Phủ (frozen rulings): mọi widget construct; StateBadge render đủ 8 State 
 ẩn/hiện running_agent; TimelinePanel giữ thứ tự dòng + empty state; ReviewPanel
 placeholder + render issue; ContextGauge placeholder + render context; GoalInput
 placeholder; `update_from` không mutate ViewModel; không import cấm.
+
+P12-001: thêm `PlanPanel` (placeholder + summary/task) và `ChecksPanel`
+(placeholder + PASS/FAIL theo thứ tự `vm.checks`).
 """
 
 import ast
@@ -13,16 +16,27 @@ from datetime import UTC, datetime
 from textual.app import App, ComposeResult
 
 from agent_loop.domain.enums import AgentName, HealthStatus, State
-from agent_loop.domain.models import ContextStatus, ReviewComment, TimelineNode
+from agent_loop.domain.models import (
+    CheckResult,
+    ContextStatus,
+    Plan,
+    ReviewComment,
+    Task,
+    TimelineNode,
+)
 from agent_loop.presentation.tui import widgets as widgets_module
 from agent_loop.presentation.tui.view_model import ViewModel
 from agent_loop.presentation.tui.widgets import (
+    ChecksPanel,
     ContextGauge,
     GoalInput,
+    PlanPanel,
     ReviewPanel,
     StateBadge,
     TimelinePanel,
+    render_checks,
     render_context,
+    render_plan,
     render_review,
     render_state,
     render_timeline_rows,
@@ -63,12 +77,36 @@ def _issue(body: str, *, severity: str = "warn") -> ReviewComment:
     return ReviewComment(file="a.py", line=7, body=body, severity=severity)  # type: ignore[arg-type]
 
 
+def _plan() -> Plan:
+    return Plan(
+        summary="tóm tắt kế hoạch",
+        tasks=[
+            Task(id="t1", title="việc một", detail="chi tiết một"),
+            Task(id="t2", title="việc hai", detail=""),
+        ],
+    )
+
+
+def _check(name: str, *, passed: bool, duration_s: float = 1.25) -> CheckResult:
+    return CheckResult(
+        name=name,
+        command=["make", name],
+        exit_code=0 if passed else 1,
+        passed=passed,
+        stdout_tail="",
+        stderr_tail="",
+        duration_s=duration_s,
+    )
+
+
 class _Harness(App[None]):
-    """App tối giản chứa cả 5 widget để Pilot mount được."""
+    """App tối giản chứa cả 7 widget để Pilot mount được."""
 
     def compose(self) -> ComposeResult:
         yield StateBadge(id="badge")
         yield TimelinePanel(id="timeline")
+        yield PlanPanel(id="plan")
+        yield ChecksPanel(id="checks")
         yield ReviewPanel(id="review")
         yield ContextGauge(id="gauge")
         yield GoalInput()
@@ -78,7 +116,16 @@ class _Harness(App[None]):
 
 
 async def test_all_widgets_construct() -> None:
-    for widget in (StateBadge(), TimelinePanel(), ReviewPanel(), ContextGauge(), GoalInput()):
+    widgets = (
+        StateBadge(),
+        TimelinePanel(),
+        PlanPanel(),
+        ChecksPanel(),
+        ReviewPanel(),
+        ContextGauge(),
+        GoalInput(),
+    )
+    for widget in widgets:
         assert widget is not None
 
 
@@ -87,6 +134,8 @@ async def test_all_widgets_mount_in_app() -> None:
         app = pilot.app
         assert isinstance(app.query_one("#badge"), StateBadge)
         assert isinstance(app.query_one("#timeline"), TimelinePanel)
+        assert isinstance(app.query_one("#plan"), PlanPanel)
+        assert isinstance(app.query_one("#checks"), ChecksPanel)
         assert isinstance(app.query_one("#review"), ReviewPanel)
         assert isinstance(app.query_one("#gauge"), ContextGauge)
         assert isinstance(app.query_one(GoalInput), GoalInput)
@@ -351,6 +400,58 @@ def test_only_textual_view_model_and_domain_imported() -> None:
         assert module.startswith(("textual", "view_model")) or module in {
             "view_model",
         }, f"unexpected import: {module}"
+
+
+# ── PlanPanel / ChecksPanel (P12-001) ──────────────────────────────────────
+
+
+def test_render_plan_placeholder_when_no_plan() -> None:
+    assert render_plan(ViewModel()) == "Plan: (none)"
+
+
+def test_render_plan_lists_summary_and_tasks() -> None:
+    text = render_plan(ViewModel(plan=_plan()))
+    assert "Plan (2 task): tóm tắt kế hoạch" in text
+    assert "- [t1] việc một" in text
+    assert "chi tiết một" in text
+    assert "- [t2] việc hai" in text
+
+
+def test_render_plan_skips_empty_detail_line() -> None:
+    text = render_plan(ViewModel(plan=_plan()))
+    # task t2 detail rỗng → không đẻ ra dòng thụt lề trống.
+    assert "\n      \n" not in text and not text.endswith("      ")
+
+
+def test_render_checks_placeholder_when_not_run() -> None:
+    assert render_checks(ViewModel()) == "Checks: (not run)"
+
+
+def test_render_checks_marks_pass_and_fail_in_order() -> None:
+    vm = ViewModel(checks=[_check("format", passed=True), _check("tests", passed=False)])
+    lines = render_checks(vm).splitlines()
+    assert lines[0].startswith("PASS  format")
+    assert lines[1].startswith("FAIL  tests")
+
+
+async def test_plan_and_checks_panels_render_from_view_model() -> None:
+    vm = ViewModel(plan=_plan(), checks=[_check("tests", passed=True)])
+    async with _Harness().run_test() as pilot:
+        plan_panel = pilot.app.query_one("#plan", PlanPanel)
+        checks_panel = pilot.app.query_one("#checks", ChecksPanel)
+        plan_panel.update_from(vm)
+        checks_panel.update_from(vm)
+        assert "tóm tắt kế hoạch" in str(plan_panel.render())
+        assert "PASS  tests" in str(checks_panel.render())
+
+
+async def test_new_panels_do_not_mutate_view_model() -> None:
+    vm = ViewModel(plan=_plan(), checks=[_check("tests", passed=True)])
+    snapshot = vm.model_dump()
+    async with _Harness().run_test() as pilot:
+        pilot.app.query_one("#plan", PlanPanel).update_from(vm)
+        pilot.app.query_one("#checks", ChecksPanel).update_from(vm)
+    assert vm.model_dump() == snapshot
 
 
 def test_health_status_enum_untouched() -> None:

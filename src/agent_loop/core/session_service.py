@@ -8,6 +8,10 @@ qua `StateRepository.load`; thiếu → `DomainError` thông điệp tất đị
 Phụ thuộc **port** `StateRepository`/`EventStore` (inject) + `WorkspaceManager` +
 `ContextManager` (verify) — không phụ thuộc impl cụ thể (§12.2, AC3).
 
+P10-012: `policy_config` inject qua constructor để `policy_snapshot` ghi ĐÚNG
+policy đang được thực thi. Service KHÔNG đọc `policy.yaml` (đó là `PolicyLoader`)
+và KHÔNG dò nội bộ `PolicyEngine` — composition root sở hữu việc nạp.
+
 Resume (P8-003, snapshot-based reconcile — DESIGN §2 line 619):
 - Snapshot là nguồn chính MỌI field; event log CHỈ để reconcile `state` (R1).
 - Fold TOÀN BỘ log, idempotent; KHÔNG tail-detection (R3). Chỉ `STATE_CHANGED`
@@ -43,11 +47,15 @@ class SessionService:
         *,
         event_store: EventStore | None = None,
         context_manager: ContextManager | None = None,
+        policy_config: PolicyConfig | None = None,
     ) -> None:
         self.workspace = workspace
         self.state_repo = state_repo
         self._event_store = event_store
         self._context_manager = context_manager
+        # Policy HIỆU LỰC do composition root nạp (P10-012). None → default, giữ
+        # tương thích cho caller cũ; service KHÔNG tự đọc file, KHÔNG dò PolicyEngine.
+        self._policy_config = policy_config
 
     async def create(self, goal: str, project_dir: Path, config: AppConfig) -> Session:
         """Dựng `Session` mới (IDLE), tạo thư mục, lưu snapshot; trả `Session` đã lưu."""
@@ -65,7 +73,7 @@ class SessionService:
                 cursor=0,
                 paused=False,
             ),
-            policy_snapshot=PolicyConfig().model_dump(mode="json"),
+            policy_snapshot=self._policy_snapshot(),
             config_snapshot=config.model_dump(mode="json"),
             created_at=now,
             updated_at=now,
@@ -73,6 +81,17 @@ class SessionService:
         self.workspace.ensure_session(session_id)
         await self.state_repo.save(session)
         return session
+
+    def _policy_snapshot(self) -> dict[str, object]:
+        """Dump policy HIỆU LỰC; không inject → default (P10-012).
+
+        Trước P10-012 hàm này luôn dump `PolicyConfig()` nên `policy_snapshot`
+        ghi `allow_shell: true` dù `policy.yaml` đặt `false` — bản ghi audit nói
+        ngược lại policy mà `PolicyEngine` thực thi (DEF-2). Dump là bản copy nên
+        `PolicyConfig` được inject KHÔNG bị mutate.
+        """
+        config = self._policy_config if self._policy_config is not None else PolicyConfig()
+        return config.model_dump(mode="json")
 
     async def load(self, session_id: str) -> Session:
         """Nạp `Session` qua port; thiếu → `DomainError` thông điệp tất định."""

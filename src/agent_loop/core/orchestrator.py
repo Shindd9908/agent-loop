@@ -12,6 +12,14 @@ emit `STATE_CHANGED{src,dst}` + persist + save TRƯỚC khi hành động kế.
 Accepted rulings (P7-005C):
 1. Event chưa có payload doc → `payload={}`. Chỉ giữ key doc: STATE_CHANGED{src,dst},
    POLICY_DENIED{action,reason}, SPEC_CHANGE_REQUIRED{detail}.
+   **Sửa đổi (P12-001)**: thêm ba payload nữa để TUI có nguồn dữ liệu —
+   PLAN_PRODUCED{summary,tasks}, CHECKS_RAN{results}, REVIEW_PRODUCED{verdict,
+   iteration,comments}. Không có payload thì `ViewModel` (§4.2) buộc phải để
+   `checks`/`review_issues` trung tính vĩnh viễn và không thể hiện plan, nên người
+   dùng không thấy được thứ mình đang được hỏi để duyệt. Các event còn lại giữ
+   nguyên `payload={}`. `results` là dump ĐẦY ĐỦ `CheckResult` (kể cả stdout/stderr
+   tail đã cap 200 dòng ở ShellCheckRunner): event log là audit trail, nên nó giữ
+   luôn output của check thay vì bản rút gọn khác với snapshot.
 2. WorkflowEngine forward-only; state machine drive retry loop.
 3. Đúng MỘT lần invoke implement/fix mỗi bước (không per Plan.task).
 4. Review `spec` = `session.plan.summary`, fallback `session.goal`.
@@ -35,9 +43,10 @@ from ..domain.enums import (
     State,
     StepStatus,
 )
-from ..domain.errors import DomainError
+from ..domain.errors import DomainError, PolicyDenied
 from ..domain.events import make_event
 from ..domain.models import (
+    CheckResult,
     CheckSpec,
     Instruction,
     Plan,
@@ -130,6 +139,19 @@ class Orchestrator:
                     break
         except asyncio.CancelledError:
             raise  # Ruling 7: propagate unchanged.
+        except PolicyDenied as exc:
+            # P10-013: deny phải để lại dấu vết TRƯỚC khi rơi vào đường lỗi chung,
+            # nếu không audit trail chỉ thấy `error{}` trần (DEF-3). Bắt riêng vì
+            # PolicyDenied là con của DomainError → phải đứng trước `except Exception`.
+            await self._emit(
+                session,
+                EventType.POLICY_DENIED,
+                payload={"action": exc.action.value, "reason": exc.reason},
+            )
+            await self._handle_fatal(session)
+            if session.state is State.FAILED:
+                return session
+            raise
         except Exception:
             await self._handle_fatal(session)
             if session.state is State.FAILED:
@@ -199,7 +221,12 @@ class Orchestrator:
             working_dir=session.project_dir,
         )
         session.plan = plan
-        await self._emit(session, EventType.PLAN_PRODUCED, agent=AgentName.CODEX)
+        await self._emit(
+            session,
+            EventType.PLAN_PRODUCED,
+            payload=_plan_payload(plan),
+            agent=AgentName.CODEX,
+        )
         await self._save(session)
         self._advance(session)
         if self._auto_accept_plan(session):
@@ -230,7 +257,7 @@ class Orchestrator:
         ]
         results = await self._check_runner.run_all(specs, cwd=session.project_dir)
         session.last_checks = results
-        await self._emit(session, EventType.CHECKS_RAN)
+        await self._emit(session, EventType.CHECKS_RAN, payload=_checks_payload(results))
         await self._save(session)
         decision = self._review_loop.evaluate_checks(
             list(zip(specs, results, strict=True)), check_retries=session.check_retries
@@ -283,7 +310,12 @@ class Orchestrator:
             meta={"prompt_version": self._prompts.version_of("review")},
             produced_by=AgentName.CODEX,
         )
-        await self._emit(session, EventType.REVIEW_PRODUCED, agent=AgentName.CODEX)
+        await self._emit(
+            session,
+            EventType.REVIEW_PRODUCED,
+            payload=_review_payload(review),
+            agent=AgentName.CODEX,
+        )
         await self._save(session)
         decision = self._review_loop.evaluate_review(
             review.verdict, review_iteration=session.review_iteration
@@ -415,6 +447,33 @@ class Orchestrator:
         if isinstance(limits, dict):
             return bool(limits.get("auto_accept_plan", False))
         return False
+
+
+# ── pure payload builders (ruling 1, P12-001) ──────────────────────────────
+# Chỉ chuyển model → dict JSON-safe. KHÔNG lọc/rút gọn: `ViewModel` dựng lại đúng
+# model từ payload, nên payload phải đủ field để `model_validate` chạy được.
+
+
+def _plan_payload(plan: Plan) -> dict[str, object]:
+    """PLAN_PRODUCED{summary,tasks} — đủ để dựng lại `Plan` ở read-model."""
+    return {
+        "summary": plan.summary,
+        "tasks": [task.model_dump(mode="json") for task in plan.tasks],
+    }
+
+
+def _checks_payload(results: list[CheckResult]) -> dict[str, object]:
+    """CHECKS_RAN{results} — dump đầy đủ `CheckResult` (tail đã cap ở runner)."""
+    return {"results": [result.model_dump(mode="json") for result in results]}
+
+
+def _review_payload(review: Review) -> dict[str, object]:
+    """REVIEW_PRODUCED{verdict,iteration,comments} — đủ cho badge + ReviewPanel."""
+    return {
+        "verdict": review.verdict.value,
+        "iteration": review.iteration,
+        "comments": [comment.model_dump(mode="json") for comment in review.comments],
+    }
 
 
 # ── pure prompt-var renderers (deterministic, no I/O) ──────────────────────

@@ -3,7 +3,7 @@ agents:
     command: ["codex", "exec", "--json", "--skip-git-repo-check"]
     capabilities: ["plan", "split", "review"]
   claude:
-    command: ["claude", "--print", "--output-format", "stream-json"]
+    command: ["claude", "--print", "--output-format", "stream-json", "--verbose"]
     capabilities: ["implement", "test"]
 
 checks:
@@ -20,6 +20,7 @@ checks:
 limits:
   max_review_iterations: 3
   max_check_retries: 2
+  check_timeout_s: 900
   auto_accept_plan: false
 
 context:

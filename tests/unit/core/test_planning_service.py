@@ -81,7 +81,7 @@ async def test_persists_plan_artifact_with_prompt_version(tmp_path: Path) -> Non
     assert art.kind == ArtifactKind.PLAN
     assert art.ref == "plan.v1.0"
     assert art.iteration == 0
-    assert art.meta["prompt_version"] == "1.0"
+    assert art.meta["prompt_version"] == "1.1"
     # Content round-trips back into a Plan.
     reloaded = Plan.model_validate_json(art.path.read_text(encoding="utf-8"))
     assert reloaded == Plan.model_validate(dict(_VALID_PLAN))

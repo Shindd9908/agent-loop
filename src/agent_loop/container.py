@@ -101,7 +101,11 @@ class Container:
         return PolicyEngine(self.policy_config)
 
     def build_check_runner(self) -> ShellCheckRunner:
-        return ShellCheckRunner(self.process_runner, self.build_policy_engine())
+        return ShellCheckRunner(
+            self.process_runner,
+            self.build_policy_engine(),
+            timeout_s=self.config.limits.check_timeout_s,
+        )
 
     def build_review_loop(self) -> ReviewLoop:
         """Ngưỡng vòng lặp lấy từ `config.limits`."""
@@ -170,6 +174,10 @@ class Container:
         `resume` cần `ContextManager` (session-scoped) → truyền `session_id`.
         `create` chưa biết id trước khi gọi (id do `SessionService` cấp) → gọi
         không tham số; khi đó `context_manager=None` (chỉ `resume` cần nó).
+
+        `policy_config` là policy HIỆU LỰC Container đã nạp (P10-012): cùng một
+        object `PolicyEngine` nhận, nên `policy_snapshot` trong `session.json`
+        khớp đúng policy được thực thi.
         """
         return SessionService(
             self.workspace,
@@ -180,6 +188,7 @@ class Container:
                 if session_id is not None
                 else None
             ),
+            policy_config=self.policy_config,
         )
 
     def build_orchestrator(self, session_id: str) -> Orchestrator:

@@ -6,6 +6,8 @@ create→load bằng nhau; 2 create id khác nhau; id hex path-safe; load thiế
 DomainError tất định; phụ thuộc StateRepository port.
 """
 
+import ast
+import inspect
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -328,3 +330,160 @@ async def test_resume_requires_event_store_and_context_manager(tmp_path: Path) -
     created = await svc.create("g", tmp_path, AppConfig())
     with pytest.raises(DomainError):
         await svc.resume(created.id)
+
+
+# ── policy_snapshot ownership (P10-012, DEF-2) ─────────────────────────────
+#
+# Smoke P10-010 phát hiện: `create()` luôn dump `PolicyConfig()` nên
+# `session.json` ghi `allow_shell: true` dù `policy.yaml` đặt `false` — bản ghi
+# audit NÓI NGƯỢC LẠI policy mà `PolicyEngine` thực thi. Policy hiệu lực giờ đi
+# vào qua constructor; các test dưới ghim cả nhánh inject và nhánh fallback.
+
+_DENY_ALL = PolicyConfig(
+    allow_git_commit=False,
+    allow_git_push=False,
+    allow_delete=False,
+    allow_network=False,
+    allow_shell=False,
+    allow_write_file=False,
+)
+
+
+def _service_with_policy(tmp_path: Path, policy: PolicyConfig) -> SessionService:
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    return SessionService(ws, FileStateRepository(ws), policy_config=policy)
+
+
+async def test_default_constructor_still_snapshots_defaults(tmp_path: Path) -> None:
+    """Caller cũ (không truyền policy_config) giữ NGUYÊN hành vi trước P10-012."""
+    svc = _service(tmp_path)
+    session = await svc.create("g", tmp_path, AppConfig())
+    assert session.policy_snapshot == PolicyConfig().model_dump(mode="json")
+
+
+async def test_injected_policy_snapshots_exact_values(tmp_path: Path) -> None:
+    """Snapshot phải là dump CHÍNH XÁC của policy được inject, không phải default."""
+    policy = PolicyConfig(allow_network=True, allow_delete=True, allow_shell=False)
+    svc = _service_with_policy(tmp_path, policy)
+    session = await svc.create("g", tmp_path, AppConfig())
+    assert session.policy_snapshot == policy.model_dump(mode="json")
+    assert session.policy_snapshot != PolicyConfig().model_dump(mode="json")
+
+
+async def test_allow_shell_false_persists_false(tmp_path: Path) -> None:
+    """Chính xác trường hợp DEF-2 quan sát được trong smoke run."""
+    svc = _service_with_policy(tmp_path, PolicyConfig(allow_shell=False))
+    session = await svc.create("g", tmp_path, AppConfig())
+    assert session.policy_snapshot["allow_shell"] is False
+    # Đọc lại từ đĩa: false phải sống sót qua vòng serialize.
+    reloaded = await svc.load(session.id)
+    assert reloaded.policy_snapshot["allow_shell"] is False
+
+
+async def test_allow_write_file_false_persists_false(tmp_path: Path) -> None:
+    svc = _service_with_policy(tmp_path, PolicyConfig(allow_write_file=False))
+    session = await svc.create("g", tmp_path, AppConfig())
+    assert session.policy_snapshot["allow_write_file"] is False
+    reloaded = await svc.load(session.id)
+    assert reloaded.policy_snapshot["allow_write_file"] is False
+
+
+async def test_every_policy_flag_round_trips(tmp_path: Path) -> None:
+    """Deny toàn bộ: mọi cờ phải là False sau create → load (không sót cờ nào)."""
+    svc = _service_with_policy(tmp_path, _DENY_ALL)
+    created = await svc.create("g", tmp_path, AppConfig())
+    reloaded = await svc.load(created.id)
+    assert reloaded.policy_snapshot == _DENY_ALL.model_dump(mode="json")
+    assert set(reloaded.policy_snapshot) == set(PolicyConfig.model_fields)
+    assert not any(reloaded.policy_snapshot.values())
+
+
+async def test_create_load_round_trip_preserves_policy_snapshot(tmp_path: Path) -> None:
+    policy = PolicyConfig(allow_git_commit=True, allow_shell=False)
+    svc = _service_with_policy(tmp_path, policy)
+    created = await svc.create("g", tmp_path, AppConfig())
+    reloaded = await svc.load(created.id)
+    assert reloaded.policy_snapshot == created.policy_snapshot
+
+
+async def test_snapshot_does_not_mutate_injected_policy(tmp_path: Path) -> None:
+    """`create()` chỉ dump (bản copy): object policy của caller KHÔNG bị sửa."""
+    policy = PolicyConfig(allow_shell=False)
+    before = policy.model_dump(mode="json")
+    svc = _service_with_policy(tmp_path, policy)
+    session = await svc.create("g", tmp_path, AppConfig())
+    assert policy.model_dump(mode="json") == before
+    # Sửa snapshot cũng không được vọng lại vào PolicyConfig.
+    session.policy_snapshot["allow_shell"] = True
+    assert policy.allow_shell is False
+
+
+async def test_snapshot_is_independent_per_session(tmp_path: Path) -> None:
+    """Hai session cùng service: dict snapshot KHÔNG dùng chung object."""
+    svc = _service_with_policy(tmp_path, PolicyConfig(allow_shell=False))
+    first = await svc.create("g", tmp_path, AppConfig())
+    second = await svc.create("g", tmp_path, AppConfig())
+    assert first.policy_snapshot == second.policy_snapshot
+    assert first.policy_snapshot is not second.policy_snapshot
+
+
+async def test_resume_unaffected_by_policy_injection(tmp_path: Path) -> None:
+    """`resume` KHÔNG đọc/ghi policy: state vẫn fold từ event log như trước."""
+    ws = WorkspaceManager(root=tmp_path / ".agent-loop")
+    repo = FileStateRepository(ws)
+    store = JsonlEventStore(ws)
+    ctx = ContextManager(
+        workspace=ws,
+        artifacts=ArtifactManager(ws, "unused"),
+        registry=AgentSessionRegistry("unused"),
+        config=ContextConfig(),
+    )
+    svc = SessionService(
+        ws, repo, event_store=store, context_manager=ctx, policy_config=_DENY_ALL
+    )
+    created = await svc.create("g", tmp_path, AppConfig())
+    await _seed(
+        tmp_path,
+        _event(created.id, 1, EventType.STATE_CHANGED, src="idle", dst="planning"),
+    )
+    resumed = await svc.resume(created.id)
+    assert resumed.state is State.PLANNING
+    # Snapshot đi qua resume nguyên vẹn (resume không dựng lại policy).
+    assert resumed.policy_snapshot == _DENY_ALL.model_dump(mode="json")
+
+
+def test_policy_config_is_keyword_only_and_optional() -> None:
+    """Chữ ký công khai: `policy_config` là keyword-only, default None."""
+    import inspect
+
+    param = inspect.signature(SessionService.__init__).parameters["policy_config"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is None
+
+
+def test_session_service_does_not_read_policy_files() -> None:
+    """Service KHÔNG tự nạp policy: không import PolicyLoader/yaml, không mở file.
+
+    Đọc `policy.yaml` thuộc lớp config (`PolicyLoader`); service chỉ NHẬN kết
+    quả. Nếu ai thêm import đó vào đây, seam nạp policy bị nhân đôi.
+    """
+    from agent_loop.core import session_service as module
+
+    tree = ast.parse(inspect.getsource(module))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+            imported.update(alias.name for alias in node.names)
+    assert "yaml" not in imported
+    assert "PolicyLoader" not in imported
+    assert "PolicyEngine" not in imported
+
+    called = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "open" not in called

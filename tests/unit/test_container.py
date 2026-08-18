@@ -187,6 +187,86 @@ def test_build_resume_service_still_wired(tmp_path: Path) -> None:
     assert service._context_manager is not None
 
 
+# ── policy_snapshot wiring (P10-012, DEF-2) ────────────────────────────────
+#
+# `PolicyEngine` và `SessionService` phải dùng CÙNG MỘT `PolicyConfig`: engine
+# thực thi nó, service ghi nó vào `session.json`. Trước P10-012 service tự dựng
+# `PolicyConfig()` nên hai bên lệch nhau khi `policy.yaml` khác default.
+
+_POLICY_YAML = """\
+policy:
+  allow_git_commit: false
+  allow_git_push: false
+  allow_delete: false
+  allow_network: false
+  allow_shell: false
+  allow_write_file: false
+"""
+
+
+def _project_with_policy(tmp_path: Path) -> Path:
+    """Scaffold có `policy.yaml` deny-all (khác hoàn toàn default)."""
+    project = _project(tmp_path)
+    (project / ".agent-loop" / "policy.yaml").write_text(_POLICY_YAML, encoding="utf-8")
+    return project
+
+
+def test_session_service_receives_container_policy_config(tmp_path: Path) -> None:
+    """Service nhận ĐÚNG object policy Container đã nạp (identity, không phải copy)."""
+    c = _container(tmp_path)
+    service = c.build_session_service()
+    assert service._policy_config is c.policy_config
+
+
+def test_session_service_policy_config_wired_for_resume_variant(tmp_path: Path) -> None:
+    """Cả hai nhánh `build_session_service` (có/không session_id) đều được wire."""
+    c = _container(tmp_path)
+    assert c.build_session_service(_SESSION_ID)._policy_config is c.policy_config
+
+
+def test_container_loads_policy_yaml_into_session_service(tmp_path: Path) -> None:
+    """`policy.yaml` deny-all → service giữ đúng cờ đã nạp, không phải default."""
+    c = build(AppConfig(), _project_with_policy(tmp_path))
+    policy = c.build_session_service()._policy_config
+    assert policy is not None
+    assert policy.allow_shell is False
+    assert policy.allow_write_file is False
+
+
+def test_enforced_policy_and_session_service_policy_are_same_object(
+    tmp_path: Path,
+) -> None:
+    """Chốt DEF-2: policy engine THỰC THI và policy service GHI là một."""
+    c = build(AppConfig(), _project_with_policy(tmp_path))
+    engine = c.build_policy_engine()
+    service = c.build_session_service()
+    assert engine._config is service._policy_config
+
+
+def test_persisted_snapshot_matches_enforced_policy(tmp_path: Path) -> None:
+    """End-to-end wiring: cờ trong `session.json` khớp quyết định của engine."""
+    c = build(AppConfig(), _project_with_policy(tmp_path))
+    session = asyncio.run(
+        c.build_session_service().create("g", c.project_dir, c.config)
+    )
+    engine = c.build_policy_engine()
+    assert session.policy_snapshot["allow_shell"] is False
+    assert engine.check(PolicyAction.SHELL).allowed is False
+    assert session.policy_snapshot["allow_shell"] == engine.check(
+        PolicyAction.SHELL
+    ).allowed
+
+
+def test_snapshot_reflects_deny_all_not_defaults(tmp_path: Path) -> None:
+    """Hồi quy trực tiếp: snapshot KHÔNG được rơi về `PolicyConfig()` default."""
+    c = build(AppConfig(), _project_with_policy(tmp_path))
+    session = asyncio.run(
+        c.build_session_service().create("g", c.project_dir, c.config)
+    )
+    assert session.policy_snapshot != PolicyConfig().model_dump(mode="json")
+    assert not any(session.policy_snapshot.values())
+
+
 # ── một EventBus dùng chung ────────────────────────────────────────────────
 def test_event_bus_builder_returns_same_instance(tmp_path: Path) -> None:
     c = _container(tmp_path)

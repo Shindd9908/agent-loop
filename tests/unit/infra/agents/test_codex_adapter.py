@@ -410,3 +410,106 @@ def test_claude_adapter_untouched_by_codex_state_machine() -> None:
     from agent_loop.infra.agents.claude_adapter import ClaudeAdapter
 
     assert not hasattr(ClaudeAdapter(_FakeRunner([])), "_pending")
+
+
+# ── 8. chuẩn hoá fence trước json.loads tầng hai (P10-014, DEF-4) ─────
+#
+# Template đã cấm fence tường minh (P10-011) nhưng model thật vẫn bọc ```json.
+# `_unfence` bỏ ĐÚNG một khối fence bao TRỌN chuỗi; mọi markdown khác giữ nguyên
+# để `json.loads` từ chối như trước.
+
+_PAYLOAD = '{"summary": "s", "tasks": []}'
+
+
+def _agent_message(text: str) -> list[ProcessEvent]:
+    """agent_message chứa `text` + turn.completed → text đi vào parse tầng hai."""
+    return _stdout(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "i0", "type": "agent_message", "text": text},
+            }
+        ),
+        json.dumps({"type": "turn.completed"}),
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _PAYLOAD,  # JSON trần: không fence
+        f"```json\n{_PAYLOAD}\n```",  # fence có language tag
+        f"```\n{_PAYLOAD}\n```",  # fence trần
+        f"\n\n  ```json\n{_PAYLOAD}\n```  \n\n",  # whitespace hai đầu
+        f"```json\n{_PAYLOAD}```",  # thiếu newline trước fence đóng
+        '```json\n{\n  "summary": "s",\n  "tasks": []\n}\n```',  # payload đa dòng
+    ],
+)
+async def test_fenced_result_is_accepted(raw: str) -> None:
+    chunks = await _collect(CodexAdapter(_FakeRunner(_agent_message(raw))), _request())
+    assert _kinds(chunks) == ["result"]
+    assert chunks[0].result == {"summary": "s", "tasks": []}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"Here is the plan\n\n```json\n{_PAYLOAD}\n```",  # prose trước
+        f"```json\n{_PAYLOAD}\n```\n\nLet me know!",  # prose sau
+        f"```json\n{_PAYLOAD}\n```\n```json\n{_PAYLOAD}\n```",  # hai khối
+        f"intro\n```json\n{_PAYLOAD}\n```\noutro",  # prose lẫn hai đầu
+        "```json\nnot json at all\n```",  # fence hợp lệ, ruột KHÔNG phải JSON
+    ],
+)
+async def test_non_bare_fence_still_errors(raw: str) -> None:
+    chunks = await _collect(CodexAdapter(_FakeRunner(_agent_message(raw))), _request())
+    assert _kinds(chunks) == ["error"]
+    assert chunks[0].text is not None
+    assert chunks[0].text.startswith("invalid result JSON:")
+
+
+async def test_error_message_quotes_original_text_not_normalized() -> None:
+    """Thông điệp lỗi PHẢI byte-identical với trước P10-014: nêu chuỗi GỐC."""
+    raw = "```json\nnope\n```"
+    chunks = await _collect(CodexAdapter(_FakeRunner(_agent_message(raw))), _request())
+    assert chunks[0].text == f"invalid result JSON: {raw!r}"
+
+
+async def test_fenced_non_object_payload_keeps_its_own_error() -> None:
+    """Fence bọc mảng: unfence xong vẫn là list → giữ nguyên error 'expected object'."""
+    events = _agent_message("```json\n[1, 2]\n```")
+    chunks = await _collect(CodexAdapter(_FakeRunner(events)), _request())
+    assert _kinds(chunks) == ["error"]
+    assert chunks[0].text == "expected result object, got list"
+
+
+def test_unfence_is_not_a_markdown_parser() -> None:
+    """Trực tiếp trên helper: chỉ khối bao TRỌN chuỗi bị bỏ, còn lại nguyên trạng."""
+    from agent_loop.infra.agents.codex_adapter import _unfence
+
+    assert _unfence(_PAYLOAD) is _PAYLOAD  # không fence → chính đối tượng cũ
+    assert _unfence(f"```json\n{_PAYLOAD}\n```") == _PAYLOAD
+    assert _unfence("`inline`") == "`inline`"
+    assert _unfence("") == ""
+    two = f"```\n{_PAYLOAD}\n```\n```\n{_PAYLOAD}\n```"
+    assert _unfence(two) == two
+
+
+def test_unfence_matches_claude_adapter_behaviour() -> None:
+    """Hai adapter phải chuẩn hoá GIỐNG NHAU — nếu lệch, agent hành xử khác nhau."""
+    from agent_loop.infra.agents.claude_adapter import _unfence as claude_unfence
+    from agent_loop.infra.agents.codex_adapter import _unfence as codex_unfence
+
+    cases = [
+        _PAYLOAD,
+        f"```json\n{_PAYLOAD}\n```",
+        f"```\n{_PAYLOAD}\n```",
+        f"  ```json\n{_PAYLOAD}\n```  ",
+        f"```json\n{_PAYLOAD}```",
+        f"prose\n```json\n{_PAYLOAD}\n```",
+        f"```json\n{_PAYLOAD}\n```\nprose",
+        f"```json\n{_PAYLOAD}\n```\n```json\n{_PAYLOAD}\n```",
+        "```json\nnot json\n```",
+    ]
+    for case in cases:
+        assert codex_unfence(case) == claude_unfence(case), case

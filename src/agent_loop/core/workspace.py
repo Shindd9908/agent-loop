@@ -8,9 +8,9 @@ Phần 1 (P3-001): path helper (thuần, không tạo file) + `ensure_session` +
 `write_temp`. Phần 2 (P3-002): git wrapper read-only (`git_diff`/`git_is_dirty`,
 subprocess đồng bộ, cwd = project root) + `checkpoint_commit` (stub roadmap R6).
 
-Bảo mật (quan sát, không phải nợ kỹ thuật ở MVP): `session_id`/`name`/`window`
-được nội suy thẳng vào path, KHÔNG sanitize — giả định input do hệ thống sinh
-(SessionService), không phải user nhập trực tiếp.
+Bảo mật: session IDs được kiểm tra là path-safe component trước khi nội suy vào
+filesystem paths. CLI có thể nhận session ID từ user nên mọi caller đều đi qua
+validation này.
 """
 
 import subprocess
@@ -36,7 +36,21 @@ class WorkspaceManager:
     # ── path helpers (thuần: chỉ tính path, KHÔNG tạo file/thư mục) ──
 
     def session_dir(self, session_id: str) -> Path:
+        self._validate_session_id(session_id)
         return self.root / _SESSIONS / session_id
+
+
+    @staticmethod
+    def _validate_session_id(session_id: str) -> None:
+        """Reject path-like IDs before they reach the filesystem."""
+        if (
+            not session_id
+            or session_id in {".", ".."}
+            or "/" in session_id
+            or chr(92) in session_id
+            or Path(session_id).is_absolute()
+        ):
+            raise ValueError("session_id must be a non-empty path-safe component")
 
     def artifacts_dir(self, session_id: str) -> Path:
         return self.session_dir(session_id) / _ARTIFACTS

@@ -7,6 +7,9 @@ Phủ (frozen rulings):
 - running_agent: cập nhật khi có agent, giữ khi None, xóa khi DONE/FAILED.
 - timeline khớp đúng projection của Timeline; trùng seq idempotent.
 - Field không có nguồn dữ liệu giữ trung tính vĩnh viễn (giới hạn event-contract).
+- P12-001: fold payload PLAN_PRODUCED/CHECKS_RAN/REVIEW_PRODUCED vào
+  plan/checks/review_issues/iteration; payload hỏng hoặc rỗng KHÔNG làm chết
+  `apply` và giữ nguyên giá trị trước đó; `reset()` xóa cả state mới.
 - DomainError từ Timeline propagate nguyên trạng (session lệch, dst thiếu/sai).
 - Không I/O, không import bị cấm.
 """
@@ -79,6 +82,7 @@ def test_view_model_neutral_defaults() -> None:
     assert vm.phase is State.IDLE
     assert vm.running_agent is None
     assert vm.progress == 0.0
+    assert vm.plan is None
     assert vm.review_issues == []
     assert vm.checks == []
     assert vm.context is None
@@ -87,10 +91,12 @@ def test_view_model_neutral_defaults() -> None:
 
 
 def test_view_model_has_exactly_the_frozen_fields() -> None:
+    # `plan` là field thứ 9, thêm ở P12-001 cùng payload PLAN_PRODUCED.
     assert set(ViewModel.model_fields) == {
         "phase",
         "running_agent",
         "progress",
+        "plan",
         "review_issues",
         "checks",
         "context",
@@ -284,6 +290,12 @@ def test_duplicate_apply_is_idempotent() -> None:
 
 
 def test_unavailable_fields_stay_neutral_across_full_stream() -> None:
+    """Event KHÔNG mang payload → mọi field phái sinh vẫn trung tính (ruling 9).
+
+    Đây là chốt tương thích ngược: event log ghi trước P12-001 có `payload={}`
+    cho cả PLAN_PRODUCED/CHECKS_RAN/REVIEW_PRODUCED, và nó phải fold được thay vì
+    làm chết `apply`. `progress`/`context` thì trung tính vĩnh viễn.
+    """
     events = [
         _event(1, type=EventType.GOAL_SUBMITTED),
         _state_changed(2, State.IDLE, State.PLANNING),
@@ -311,6 +323,171 @@ def test_progress_not_derived_from_timeline_length() -> None:
         vm = builder.apply(_event(seq))
     assert len(vm.timeline) == 10
     assert vm.progress == 0.0
+
+
+# ── fold payload có contract (P12-001) ────────────────────────────────────
+
+_PLAN_PAYLOAD: dict[str, object] = {
+    "summary": "tóm tắt",
+    "tasks": [{"id": "t1", "title": "việc một", "detail": "chi tiết"}],
+}
+
+_CHECK_PAYLOAD: dict[str, object] = {
+    "results": [
+        {
+            "name": "tests",
+            "command": ["make", "test"],
+            "exit_code": 1,
+            "passed": False,
+            "stdout_tail": "",
+            "stderr_tail": "bung",
+            "duration_s": 2.5,
+        }
+    ]
+}
+
+_REVIEW_PAYLOAD: dict[str, object] = {
+    "verdict": "changes_requested",
+    "iteration": 2,
+    "comments": [{"file": "a.py", "line": 3, "body": "sửa đi", "severity": "block"}],
+}
+
+
+def _plan_event(seq: int = 1, payload: dict[str, object] | None = None) -> Event:
+    return _event(
+        seq,
+        type=EventType.PLAN_PRODUCED,
+        agent=AgentName.CODEX,
+        payload=_PLAN_PAYLOAD if payload is None else payload,
+    )
+
+
+def test_plan_payload_folds_into_view_model() -> None:
+    vm = ViewModelBuilder().apply(_plan_event())
+    assert vm.plan is not None
+    assert vm.plan.summary == "tóm tắt"
+    assert [task.id for task in vm.plan.tasks] == ["t1"]
+    assert vm.plan.tasks[0].detail == "chi tiết"
+
+
+def test_checks_payload_folds_into_view_model() -> None:
+    vm = ViewModelBuilder().apply(
+        _event(1, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD)
+    )
+    assert [check.name for check in vm.checks] == ["tests"]
+    assert vm.checks[0].passed is False
+    assert vm.checks[0].duration_s == 2.5
+
+
+def test_review_payload_folds_into_issues_and_iteration() -> None:
+    vm = ViewModelBuilder().apply(
+        _event(1, type=EventType.REVIEW_PRODUCED, payload=_REVIEW_PAYLOAD)
+    )
+    assert [issue.body for issue in vm.review_issues] == ["sửa đi"]
+    assert vm.review_issues[0].severity == "block"
+    assert vm.iteration == 2
+
+
+def test_folded_state_persists_across_later_events() -> None:
+    """Plan/checks phải còn nguyên ở snapshot sau, không chỉ ở event mang chúng."""
+    builder = ViewModelBuilder()
+    builder.apply(_plan_event(1))
+    builder.apply(_event(2, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD))
+    vm = builder.apply(_state_changed(3, State.IDLE, State.PLANNING))
+    assert vm.plan is not None
+    assert len(vm.checks) == 1
+
+
+def test_later_checks_run_replaces_previous_results() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD))
+    vm = builder.apply(
+        _event(2, type=EventType.CHECKS_RAN, payload={"results": []})
+    )
+    # `results: []` là dữ liệu hợp lệ (không có check nào), khác với "không có payload".
+    assert vm.checks == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"summary": "thiếu tasks"},
+        {"summary": "sai kiểu", "tasks": "not-a-list"},
+        {"tasks": [{"id": "t1"}]},
+    ],
+)
+def test_malformed_plan_payload_is_ignored(payload: dict[str, object]) -> None:
+    """Ruling 9: payload lạ KHÔNG raise (bus fail-fast sẽ giết cả run)."""
+    vm = ViewModelBuilder().apply(_plan_event(1, payload))
+    assert vm.plan is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"results": "not-a-list"}, {"results": [{"name": "thiếu field"}]}],
+)
+def test_malformed_checks_payload_keeps_previous_value(
+    payload: dict[str, object],
+) -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD))
+    vm = builder.apply(_event(2, type=EventType.CHECKS_RAN, payload=payload))
+    assert [check.name for check in vm.checks] == ["tests"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"comments": "not-a-list"}, {"comments": [{"severity": "block"}]}],
+)
+def test_malformed_review_payload_keeps_previous_value(
+    payload: dict[str, object],
+) -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_event(1, type=EventType.REVIEW_PRODUCED, payload=_REVIEW_PAYLOAD))
+    vm = builder.apply(_event(2, type=EventType.REVIEW_PRODUCED, payload=payload))
+    assert [issue.body for issue in vm.review_issues] == ["sửa đi"]
+    assert vm.iteration == 2
+
+
+def test_review_payload_without_iteration_defaults_to_zero() -> None:
+    vm = ViewModelBuilder().apply(
+        _event(
+            1,
+            type=EventType.REVIEW_PRODUCED,
+            payload={"comments": [{"body": "x", "severity": "info"}]},
+        )
+    )
+    assert vm.iteration == 0
+
+
+def test_payload_on_unrelated_event_type_is_not_absorbed() -> None:
+    """Chỉ 3 event type có contract mới được đọc payload."""
+    vm = ViewModelBuilder().apply(
+        _event(1, type=EventType.AGENT_OUTPUT, payload=_PLAN_PAYLOAD)
+    )
+    assert vm.plan is None
+
+
+def test_reset_clears_folded_state() -> None:
+    builder = ViewModelBuilder()
+    builder.apply(_plan_event(1))
+    builder.apply(_event(2, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD))
+    builder.apply(_event(3, type=EventType.REVIEW_PRODUCED, payload=_REVIEW_PAYLOAD))
+    vm = builder.reset()
+    assert vm.plan is None
+    assert vm.checks == []
+    assert vm.review_issues == []
+    assert vm.iteration == 0
+
+
+def test_folded_lists_do_not_alias_across_snapshots() -> None:
+    builder = ViewModelBuilder()
+    first = builder.apply(_event(1, type=EventType.CHECKS_RAN, payload=_CHECK_PAYLOAD))
+    second = builder.apply(_state_changed(2, State.IDLE, State.PLANNING))
+    assert first.checks is not second.checks
+    first.checks.clear()
+    assert len(second.checks) == 1
 
 
 # ── snapshot độc lập ──────────────────────────────────────────────────────

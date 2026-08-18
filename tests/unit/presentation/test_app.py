@@ -1,10 +1,13 @@
 """Unit tests cho AgentLoopApp (P9-003D) — dùng Textual Pilot, không thêm dep.
 
-Phủ (frozen rulings): app construct; 5 widget mount; subscribe bus đúng một chỗ;
+Phủ (frozen rulings): app construct; 7 widget mount; subscribe bus đúng một chỗ;
 một event publish → StateBadge cập nhật; timeline mọc theo event; trùng seq không
 nhân dòng; submit goal phát callback (không gọi Orchestrator); placeholder của
 ReviewPanel/ContextGauge sống sót; đúng một consumer (không worker phụ);
 không import bị cấm.
+
+P12-001: PLAN_PRODUCED/CHECKS_RAN publish qua bus phải chảy tới PlanPanel/
+ChecksPanel, và `reset_view()` phải dọn cả hai khi bắt đầu goal mới.
 """
 
 import ast
@@ -13,6 +16,8 @@ import inspect
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from agent_loop.core.event_bus import EventBus
 from agent_loop.domain.enums import AgentName, EventType, State
 from agent_loop.domain.errors import DomainError
@@ -20,8 +25,10 @@ from agent_loop.domain.events import Event
 from agent_loop.presentation.tui import app as app_module
 from agent_loop.presentation.tui.app import AgentLoopApp
 from agent_loop.presentation.tui.widgets import (
+    ChecksPanel,
     ContextGauge,
     GoalInput,
+    PlanPanel,
     ReviewPanel,
     StateBadge,
     TimelinePanel,
@@ -97,6 +104,8 @@ async def test_all_widgets_mounted() -> None:
     async with app.run_test():
         assert len(app.query(StateBadge)) == 1
         assert len(app.query(TimelinePanel)) == 1
+        assert len(app.query(PlanPanel)) == 1
+        assert len(app.query(ChecksPanel)) == 1
         assert len(app.query(ReviewPanel)) == 1
         assert len(app.query(ContextGauge)) == 1
         assert len(app.query(GoalInput)) == 1
@@ -107,6 +116,8 @@ async def test_mounted_widgets_are_the_owned_instances() -> None:
     async with app.run_test():
         assert app.query_one(StateBadge) is app.state_badge
         assert app.query_one(TimelinePanel) is app.timeline_panel
+        assert app.query_one(PlanPanel) is app.plan_panel
+        assert app.query_one(ChecksPanel) is app.checks_panel
         assert app.query_one(ReviewPanel) is app.review_panel
         assert app.query_one(ContextGauge) is app.context_gauge
         assert app.query_one(GoalInput) is app.goal_input
@@ -218,6 +229,7 @@ async def test_timeline_panel_columns() -> None:
 
 
 async def test_review_panel_placeholder_survives() -> None:
+    """REVIEW_PRODUCED KHÔNG kèm payload (log cũ) → placeholder giữ nguyên."""
     from agent_loop.presentation.tui.widgets import render_review
 
     bus = EventBus()
@@ -237,6 +249,130 @@ async def test_context_gauge_placeholder_survives() -> None:
         await bus.publish(_event(1, type=EventType.CHECKPOINT))
         assert app.view_model.context is None
         assert render_context(app.view_model) == "Context: n/a"
+
+
+# ── payload event → PlanPanel / ChecksPanel (P12-001) ──────────────────────
+
+_PLAN_PAYLOAD: dict[str, object] = {
+    "summary": "tóm tắt kế hoạch",
+    "tasks": [{"id": "t1", "title": "việc một", "detail": "chi tiết"}],
+}
+
+_CHECKS_PAYLOAD: dict[str, object] = {
+    "results": [
+        {
+            "name": "tests",
+            "command": ["make", "test"],
+            "exit_code": 1,
+            "passed": False,
+            "stdout_tail": "",
+            "stderr_tail": "bung",
+            "duration_s": 3.0,
+        }
+    ]
+}
+
+
+async def test_plan_event_reaches_plan_panel() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        assert "Plan: (none)" in str(app.plan_panel.render())
+        await bus.publish(
+            _event(
+                1,
+                type=EventType.PLAN_PRODUCED,
+                agent=AgentName.CODEX,
+                payload=_PLAN_PAYLOAD,
+            )
+        )
+        assert app.view_model.plan is not None
+        rendered = str(app.plan_panel.render())
+        assert "tóm tắt kế hoạch" in rendered
+        assert "[t1] việc một" in rendered
+
+
+async def test_checks_event_reaches_checks_panel() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        assert "Checks: (not run)" in str(app.checks_panel.render())
+        await bus.publish(_event(1, type=EventType.CHECKS_RAN, payload=_CHECKS_PAYLOAD))
+        assert "FAIL  tests" in str(app.checks_panel.render())
+
+
+async def test_review_payload_reaches_review_panel() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(
+            _event(
+                1,
+                type=EventType.REVIEW_PRODUCED,
+                agent=AgentName.CODEX,
+                payload={
+                    "verdict": "changes_requested",
+                    "iteration": 1,
+                    "comments": [{"file": "a.py", "line": 2, "body": "sửa", "severity": "block"}],
+                },
+            )
+        )
+        assert "sửa" in str(app.review_panel.render())
+
+
+async def test_malformed_payload_does_not_break_the_bus() -> None:
+    """Bus fail-fast: subscriber raise là giết cả run — payload lạ phải bị nuốt."""
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(
+            _event(1, type=EventType.PLAN_PRODUCED, payload={"tasks": "not-a-list"})
+        )
+        assert app.view_model.plan is None
+        assert "Plan: (none)" in str(app.plan_panel.render())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (142, 33), (100, 20)])
+async def test_goal_input_stays_on_screen_with_long_plan(size: tuple[int, int]) -> None:
+    """Ô nhập goal KHÔNG được rơi khỏi màn hình khi plan/timeline dài.
+
+    Hồi quy cho P12-001: với `Vertical` phẳng, plan (14 dòng) + timeline (mọc theo
+    event) + checks đẩy `GoalInput` xuống y=35 trên terminal 33 dòng — bấm gì cũng
+    không thấy ô nhập. Vùng hiển thị phải nằm trong `VerticalScroll`.
+    """
+    long_plan: dict[str, object] = {
+        "summary": "tóm tắt " * 30,
+        "tasks": [
+            {"id": f"t{i}", "title": f"việc {i}", "detail": "chi tiết " * 10}
+            for i in range(10)
+        ],
+    }
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test(size=size) as pilot:
+        for seq in range(1, 30):
+            await bus.publish(_state_changed(seq, State.PLANNING))
+        await bus.publish(_event(30, type=EventType.PLAN_PRODUCED, payload=long_plan))
+        await bus.publish(_event(31, type=EventType.CHECKS_RAN, payload=_CHECKS_PAYLOAD))
+        await pilot.pause()
+        region = app.goal_input.region
+        screen_height = app.screen.size.height
+        assert region.height > 0
+        assert region.y >= 0
+        assert region.y + region.height <= screen_height
+
+
+async def test_reset_view_clears_plan_and_checks_panels() -> None:
+    bus = EventBus()
+    app = AgentLoopApp(event_bus=bus)
+    async with app.run_test():
+        await bus.publish(_event(1, type=EventType.PLAN_PRODUCED, payload=_PLAN_PAYLOAD))
+        await bus.publish(_event(2, type=EventType.CHECKS_RAN, payload=_CHECKS_PAYLOAD))
+        app.reset_view()
+        assert app.view_model.plan is None
+        assert app.view_model.checks == []
+        assert "Plan: (none)" in str(app.plan_panel.render())
+        assert "Checks: (not run)" in str(app.checks_panel.render())
 
 
 # ── goal submission ────────────────────────────────────────────────────────
@@ -303,8 +439,13 @@ def test_bindings_use_approved_keys() -> None:
     assert _binding_map() == {
         "ctrl+p": "approve",
         "ctrl+r": "continue",
-        "ctrl+q": "abort",
+        "ctrl+b": "abort",
     }
+
+
+def test_ctrl_q_is_left_to_textual_quit() -> None:
+    """P12-002: giành ctrl+q là xóa sạch đường thoát của app."""
+    assert "ctrl+q" not in _binding_map()
 
 
 def test_old_conflicting_keys_are_not_app_bindings() -> None:
@@ -339,13 +480,13 @@ async def test_ctrl_r_continues_while_input_focused() -> None:
         assert seen == ["continue"]
 
 
-async def test_ctrl_q_aborts_while_input_focused() -> None:
+async def test_ctrl_b_aborts_while_input_focused() -> None:
     seen: list[str] = []
     app = AgentLoopApp(on_abort=lambda: seen.append("abort"))
     async with app.run_test() as pilot:
         app.goal_input.focus()
         await pilot.pause()
-        await pilot.press("ctrl+q")
+        await pilot.press("ctrl+b")
         assert seen == ["abort"]
 
 
@@ -367,7 +508,7 @@ async def test_binding_keys_without_callbacks_are_noop() -> None:
     async with app.run_test() as pilot:
         app.goal_input.focus()
         await pilot.pause()
-        for key in ("ctrl+p", "ctrl+r", "ctrl+q"):
+        for key in ("ctrl+p", "ctrl+r", "ctrl+b"):
             await pilot.press(key)
         assert app.view_model.phase is State.IDLE
         assert app.is_running
@@ -734,6 +875,8 @@ def test_only_allowed_modules_imported() -> None:
         "textual.app",
         "textual.binding",
         "textual.containers",
+        # P12-001: `Content` để message lỗi không bị Rich markup nuốt (widgets ruling 9).
+        "textual.content",
         "textual.widgets",
         "textual.worker",
         "core.event_bus",
